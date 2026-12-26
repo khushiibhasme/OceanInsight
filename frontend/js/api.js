@@ -35,13 +35,31 @@
     }
   }
 
+  let _csrfToken = "";
+  let _onUnauthorized = null;
+
+  function readCookie(name) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = document.cookie.match(new RegExp("(?:^|; )" + escaped + "=([^;]*)"));
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
+  function getCsrfToken() {
+    return readCookie("oi_csrf") || _csrfToken || "";
+  }
+
   async function request(path, options = {}) {
-    const opts = { method: options.method || "GET", headers: {} };
+    const method = (options.method || "GET").toUpperCase();
+    const opts = { method, headers: {}, credentials: "same-origin" };
     if (options.body instanceof FormData) {
       opts.body = options.body;
     } else if (options.body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
+    }
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const csrf = getCsrfToken();
+      if (csrf) opts.headers["X-CSRF-Token"] = csrf;
     }
     if (options.signal) opts.signal = options.signal;
     let res;
@@ -55,7 +73,14 @@
     try { data = text ? JSON.parse(text) : null; } catch (_) { data = { raw: text }; }
     if (!res.ok) {
       const e = (data && data.error) || {};
-      throw new ApiError(res.status, e.code || "http_error", e.message || `HTTP ${res.status}`, e.details);
+      const err = new ApiError(res.status, e.code || "http_error", e.message || `HTTP ${res.status}`, e.details);
+      if (res.status === 401 && !options.ignoreAuthError && typeof _onUnauthorized === "function") {
+        _onUnauthorized(err);
+      }
+      throw err;
+    }
+    if (data && typeof data.csrf_token === "string" && data.csrf_token) {
+      _csrfToken = data.csrf_token;
     }
     return data;
   }
@@ -64,7 +89,10 @@
     get: (p, o) => request(p, { ...o, method: "GET" }),
     post: (p, body, o) => request(p, { ...o, method: "POST", body }),
     put: (p, body, o) => request(p, { ...o, method: "PUT", body }),
+    patch: (p, body, o) => request(p, { ...o, method: "PATCH", body }),
     del: (p, o) => request(p, { ...o, method: "DELETE" }),
+    setCsrfToken: (t) => { _csrfToken = t || ""; },
+    setUnauthorizedHandler: (fn) => { _onUnauthorized = fn; },
     ApiError,
   };
 

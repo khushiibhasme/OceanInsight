@@ -5,6 +5,7 @@ import hashlib
 import io
 import re
 import uuid
+import warnings
 from dataclasses import dataclass
 
 from fastapi import HTTPException, UploadFile
@@ -65,12 +66,26 @@ async def validate_image_upload(upload: UploadFile) -> ValidatedUpload:
     if len(data) > max_bytes:
         raise HTTPException(status_code=413, detail={
             "code": "file_too_large", "message": f"File exceeds the {s.max_upload_mb} MB limit."})
+    max_pixels = int(s.max_image_pixels)
     try:
-        probe = Image.open(io.BytesIO(data))
-        probe.verify()  # header/structure check
-        img = Image.open(io.BytesIO(data))
-        img.load()      # full decode catches truncated/corrupted data
-        width, height = img.size
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            Image.MAX_IMAGE_PIXELS = max_pixels
+            probe = Image.open(io.BytesIO(data))
+            probe.verify()  # header/structure check
+            img = Image.open(io.BytesIO(data))
+            width, height = img.size
+            if width * height > max_pixels:
+                raise HTTPException(status_code=400, detail={
+                    "code": "bad_dimensions",
+                    "message": f"Image exceeds the maximum pixel limit ({max_pixels:,} pixels)."})
+            img.load()      # full decode catches truncated/corrupted data
+    except HTTPException:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "bad_dimensions",
+            "message": f"Image exceeds the maximum pixel limit ({max_pixels:,} pixels)."}) from exc
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
         raise HTTPException(status_code=400, detail={
             "code": "corrupted_image", "message": f"The file could not be decoded as an image ({type(exc).__name__})."}) from exc

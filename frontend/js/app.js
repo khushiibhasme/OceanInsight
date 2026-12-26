@@ -33,8 +33,8 @@
   };
   const STEP_ORDER = Object.keys(STEP_LABELS);
 
-  const state = { status: null, settings: null, sample: null, batch: null, map: null, mapPayload: null,
-                  dbPage: 1, dbPages: 1, rlItems: [], rlSample: null, pollTimer: null, viewers: {} };
+  const state = { user: null, demoActive: false, pendingHash: "", status: null, settings: null, sample: null, batch: null, map: null, mapPayload: null,
+                  dbPage: 1, dbPages: 1, rlItems: [], rlSample: null, pollTimer: null, viewers: {}, demoViewer: null, demoSamples: [] };
 
   /* ================================================================= ui == */
   function toast(title, text, kind = "") {
@@ -127,6 +127,9 @@
   }
   const currentView = () => parseHash().view;
   function route() {
+    if (isDemoHash()) { enterDemo(); return; }
+    if (!state.user) { showAuthGate(); return; }
+    if (state.demoActive) leaveDemoUI();
     const { view, params } = parseHash();
     VIEWS.forEach((x) => { const s = $(`#view-${x}`); if (s) s.hidden = x !== view; });
     $$(".mainnav a").forEach((a) => {
@@ -189,8 +192,12 @@
     }
   }
   function applySettings(st) {
+    if (state.user) {
+      const analyst = $("#m-analyst");
+      if (analyst) analyst.value = state.user.full_name || state.user.username;
+    }
     if (!st) return;
-    [["#m-location", st.default_location], ["#m-type", st.default_sample_type], ["#m-analyst", st.analyst_name]]
+    [["#m-location", st.default_location], ["#m-type", st.default_sample_type]]
       .forEach(([sel, v]) => { const el = $(sel); if (el && !el.value && v) el.value = v; });
   }
   function engineFacts(m) {
@@ -931,7 +938,7 @@
             <button class="btn btn-sm btn-ghost" data-act="skip" type="button">Skip</button>
           </div>
           <div class="field"><label for="rv-note">Note</label><input class="input" id="rv-note" maxlength="2000" placeholder="Optional"></div>
-          <label class="switch"><input type="checkbox" id="rv-expert"><span class="track"></span>I am reviewing as an expert</label>
+          <label class="switch"><input type="checkbox" id="rv-expert"${state.user && state.user.can_expert_review ? "" : " disabled"}><span class="track"></span>I am reviewing as an expert${state.user && state.user.can_expert_review ? "" : " (expert/admin role required)"}</label>
         </div>
         <p class="policy-note">Confirming or relabelling adds this observation to the verified reference library. Your name, your role and what the system originally said are recorded with the decision.</p>
         ${d.reviews && d.reviews.length ? `<details class="disclose sub"><summary>Earlier decisions (${d.reviews.length})</summary><ul class="plain-list">${d.reviews.map((r) =>
@@ -957,14 +964,9 @@
   }
 
   async function submitReview(id, action) {
-    const reviewer = ((state.settings && state.settings.analyst_name) || "").trim();
-    if (!reviewer) {
-      toast("Add your name first", "It is recorded with every decision. Settings, General, Your name.", "warn");
-      go("#/settings?tab=general");
-      return;
-    }
-    const body = { detection_id: id, action, reviewer, note: ($("#rv-note") && $("#rv-note").value) || null,
-                   reviewer_role: $("#rv-expert") && $("#rv-expert").checked ? "expert" : "reviewer" };
+    if (!state.user) { showAuthGate("Please sign in to record a verification decision."); return; }
+    const body = { detection_id: id, action, note: ($("#rv-note") && $("#rv-note").value) || null,
+                   reviewer_role: (state.user.can_expert_review && $("#rv-expert") && $("#rv-expert").checked) ? "expert" : "reviewer" };
     if (action === "confirm" || action === "relabel") body.label = $("#rv-label") && $("#rv-label").value;
     try {
       const res = await api.post("/api/reviews", body);
@@ -1075,6 +1077,16 @@
   async function loadSettings(params = new URLSearchParams()) {
     const current = $(".settings-tabs .tab.is-on");
     selectTab(params.get("tab") || (current && current.dataset.tab) || "general");
+    const admin = !!(state.user && state.user.is_admin);
+    if (state.user) {
+      $("#s-analyst").value = state.user.full_name || state.user.username;
+      $("#s-account-user").value = state.user.username;
+      $("#s-account-role").value = state.user.role;
+    }
+    $("#global-defaults-wrap").hidden = !admin;
+    const adminNote = $("#analysis-admin-note");
+    if (adminNote) adminNote.hidden = admin;
+    $$("#analysis-form input, #analysis-form select, #analysis-form button[type='submit']").forEach((el) => { el.disabled = !admin; });
     try {
       const st = await api.get("/api/system/settings");
       state.settings = st;
@@ -1087,15 +1099,20 @@
       setR("#k-dens", "#k-dens-out", st.density);
       $("#s-topk").value = st.similarity_top_k; $("#s-demo").value = st.demo_classifier;
       $("#k-margin").value = st.margin; $("#k-ref").value = st.min_reference;
-      $("#s-analyst").value = st.analyst_name || ""; $("#s-loc").value = st.default_location || ""; $("#s-stype").value = st.default_sample_type || "";
+      $("#s-loc").value = st.default_location || ""; $("#s-stype").value = st.default_sample_type || "";
     } catch (err) { const f = friendly(err); toast("The settings could not be loaded", f.title, "danger"); }
   }
   const flash = (sel, ms) => { $(sel).hidden = false; setTimeout(() => { $(sel).hidden = true; }, ms); };
   $("#general-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      state.settings = await api.put("/api/system/settings", { analyst_name: $("#s-analyst").value,
-        default_location: $("#s-loc").value, default_sample_type: $("#s-stype").value });
+      const res = await api.patch("/api/auth/me", { full_name: $("#s-analyst").value.trim() });
+      state.user = res.user;
+      syncUserBar();
+      if (state.user.is_admin) {
+        state.settings = await api.put("/api/system/settings", {
+          default_location: $("#s-loc").value, default_sample_type: $("#s-stype").value });
+      }
       flash("#g-saved", 2500);
       applySettings(state.settings);
     } catch (err) { toast("The changes were not saved", err.message, "danger"); }
@@ -1146,14 +1163,15 @@
           : active ? `<b>${escapeHtml(m.model_name)} v${escapeHtml(m.model_version)}</b> is registered and in use.`
           : "<b>No trained marine model is registered.</b> Objects are located by classical image processing, and labels are suggestions from shape rules."}</p>
         ${kv([...engineFacts(m).slice(0, 5), ["Registry", m.reason]])}
-        <div class="modal-actions"><button class="btn btn-sm" id="btn-reload" type="button">Reload model registry</button>
+        <div class="modal-actions">${state.user && state.user.is_admin ? `<button class="btn btn-sm" id="btn-reload" type="button">Reload model registry</button>` : `<span class="muted small">Reloading the model registry requires an administrator account.</span>`}
           <a class="btn btn-sm btn-ghost" href="/api/docs" target="_blank" rel="noopener">${icon("external")}API documentation</a></div>
       </div>
       <div class="card"><div class="panel-head"><h2>Measured accuracy</h2></div>
         ${m.metrics ? measuredHtml(m)
           : `<div class="empty slim"><strong>Not measured</strong><span>Figures appear here only after a validation run on labelled images writes them to the model manifest. Nothing is estimated.</span></div>`}
       </div>`;
-      $("#btn-reload").addEventListener("click", async () => {
+      const reloadBtn = $("#btn-reload");
+      if (reloadBtn) reloadBtn.addEventListener("click", async () => {
         try { await api.post("/api/system/model/reload"); toast("Model registry reloaded", "", "ok"); loadModelPanel(); loadStatus(); }
         catch (err) { toast("The registry was not reloaded", err.message, "danger"); }
       });
@@ -1167,8 +1185,8 @@
       box.innerHTML = `<div class="card"><div class="panel-head"><h2>System</h2></div>
         ${kv([["Application", `${s.app.name} v${s.app.version} (${s.app.environment})`], ["Python", `${s.app.python} on ${s.app.os}`],
            ["Running for", `${Math.floor(s.app.uptime_s / 60)} min`], ["Database", `${s.database.engine}, ${s.database.message}`],
-           ["Samples", fmt.num(s.counts.samples)], ["Objects", fmt.num(s.counts.detections)],
-           ["Unknown objects", fmt.num(s.counts.unknown_observations)], ["In progress", fmt.num(s.counts.processing)],
+           ["Samples", s.counts ? fmt.num(s.counts.samples) : "—"], ["Objects", s.counts ? fmt.num(s.counts.detections) : "—"],
+           ["Unknown objects", s.counts ? fmt.num(s.counts.unknown_observations) : "—"], ["In progress", s.counts ? fmt.num(s.counts.processing) : "—"],
            ["Largest upload", `${s.limits.max_upload_mb} MB`], ["Accepted types", s.limits.allowed_extensions.join(", ")]])}
       </div>`;
     } catch (err) { showError(box, err, loadSystemPanel); }
@@ -1284,11 +1302,231 @@
   });
   $("#live-device").addEventListener("change", async () => { if (live.camera.active) await live.start(); });
 
-  /* ================================================================ boot = */
-  (async function boot() {
+  /* ========================================================= auth & demo = */
+  const isDemoHash = () => (location.hash || "").startsWith("#/demo") || new URLSearchParams(location.search).get("demo") === "1";
+
+  function syncUserBar() {
+    const bar = $("#user-bar");
+    const nav = $(".mainnav");
+    const demoNav = $("#demo-nav");
+    if (state.user) {
+      bar.hidden = false;
+      demoNav.hidden = true;
+      nav.hidden = false;
+      $("#user-name").textContent = state.user.full_name || state.user.username;
+      $("#user-pill").title = `${state.user.username} (${state.user.role})`;
+    } else if (state.demoActive) {
+      bar.hidden = true;
+      demoNav.hidden = false;
+      nav.hidden = true;
+    } else {
+      bar.hidden = true;
+      demoNav.hidden = true;
+      nav.hidden = true;
+    }
+  }
+
+  function setAuthTab(which) {
+    const login = which !== "register";
+    $("#tab-login").classList.toggle("is-on", login);
+    $("#tab-login").setAttribute("aria-selected", String(login));
+    $("#tab-register").classList.toggle("is-on", !login);
+    $("#tab-register").setAttribute("aria-selected", String(!login));
+    $("#login-form").hidden = !login;
+    $("#register-form").hidden = login;
+    $("#auth-error").hidden = true;
+  }
+
+  function showAuthGate(noticeText = "") {
+    if (live.camera.active) live.stop();
+    state.demoActive = false;
+    $("#demo-banner").hidden = true;
+    $("#demo-view").hidden = true;
+    $("#main").hidden = true;
+    $("#auth-gate").hidden = false;
+    const notice = $("#auth-notice");
+    notice.hidden = !noticeText;
+    notice.textContent = noticeText;
+    $("#auth-error").hidden = true;
+    syncUserBar();
+  }
+
+  function showAuthError(msg) {
+    const box = $("#auth-error");
+    box.hidden = false;
+    box.textContent = msg;
+  }
+
+  function leaveDemoUI() {
+    state.demoActive = false;
+    $("#demo-banner").hidden = true;
+    $("#demo-view").hidden = true;
+    if (state.demoViewer) { state.demoViewer.destroy(); state.demoViewer = null; }
+  }
+
+  async function onAuthenticated(user) {
+    state.user = user;
+    leaveDemoUI();
+    $("#auth-gate").hidden = true;
+    $("#main").hidden = false;
+    syncUserBar();
     await loadStatus();
+    if (isDemoHash() || !location.hash || location.hash === "#") {
+      history.replaceState(null, "", state.pendingHash && !state.pendingHash.startsWith("#/demo") ? state.pendingHash : "#/analyze");
+    }
+    state.pendingHash = "";
     route();
     loadReviewCount();
-    setInterval(loadStatus, 60000);
+  }
+
+  async function enterDemo() {
+    if (live.camera.active) live.stop();
+    state.demoActive = true;
+    $("#auth-gate").hidden = true;
+    $("#main").hidden = true;
+    $("#demo-banner").hidden = false;
+    $("#demo-view").hidden = false;
+    syncUserBar();
+    document.title = "Portfolio Demo — OceanInsight";
+    await loadStatus();
+    try {
+      const [list, dist, conf] = await Promise.all([
+        api.get("/api/demo/samples", { ignoreAuthError: true }),
+        api.get("/api/demo/analytics/distribution", { ignoreAuthError: true }),
+        api.get("/api/demo/analytics/confidence", { ignoreAuthError: true }),
+      ]);
+      state.demoSamples = list.items || [];
+      if (list.note) $("#demo-provenance").textContent = list.note;
+      const picker = $("#demo-picker");
+      picker.innerHTML = state.demoSamples.map((s) => `<option value="${escapeHtml(s.sample_id)}">${escapeHtml(s.sample_id)} — ${escapeHtml(s.location || "Example")}</option>`).join("");
+      if (state.demoSamples.length) await renderDemoSample(state.demoSamples[0].sample_id);
+      Charts.distribution("demo-ch-dist", dist);
+      Charts.confidence("demo-ch-conf", conf);
+    } catch (err) {
+      showError($("#demo-body"), err, enterDemo);
+    }
+  }
+
+  async function renderDemoSample(demoId) {
+    const root = $("#demo-body");
+    try {
+      const d = await api.get(`/api/demo/samples/${q(demoId)}`, { ignoreAuthError: true });
+      if (state.demoViewer) { state.demoViewer.destroy(); state.demoViewer = null; }
+      const crops = (d.detections || []).filter((x) => x.crop_url);
+      root.innerHTML = `
+        <div class="bench">
+          <div class="bench-main">
+            <figure data-role="viewer"></figure>
+            ${crops.length ? `<section class="strip"><div class="strip-head"><h2>Example objects</h2><span class="muted small">Read-only preloaded output</span></div>
+              <div class="thumbs">${crops.map(thumb).join("")}</div></section>` : ""}
+          </div>
+          <aside class="bench-side">
+            ${evidencePanel(d)}${compositionPanel(d)}${qualityPanel(d)}
+            ${detailsPanel(d)}
+          </aside>
+        </div>`;
+      state.demoViewer = new window.OIViewer($('[data-role="viewer"]', root), {});
+      state.demoViewer.setSample(d, { animate: !reduceMotion });
+    } catch (err) {
+      showError(root, err, () => renderDemoSample(demoId));
+    }
+  }
+
+  $("#tab-login").addEventListener("click", () => setAuthTab("login"));
+  $("#tab-register").addEventListener("click", () => setAuthTab("register"));
+  $("#btn-try-demo").addEventListener("click", () => go("#/demo"));
+  $("#btn-demo-exit").addEventListener("click", () => { history.replaceState(null, "", "#/analyze"); showAuthGate(); });
+  $("#btn-demo-signin").addEventListener("click", () => { history.replaceState(null, "", "#/analyze"); showAuthGate(); });
+  $("#demo-picker").addEventListener("change", (e) => renderDemoSample(e.target.value));
+
+  $$(".pw-toggle").forEach((btn) => btn.addEventListener("click", () => {
+    const input = document.getElementById(btn.dataset.pw);
+    if (!input) return;
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    btn.setAttribute("aria-pressed", String(!showing));
+    btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+  }));
+
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").hidden = true;
+    const btn = $("#btn-login");
+    btn.disabled = true; btn.textContent = "Signing in…";
+    try {
+      const res = await api.post("/api/auth/login", {
+        identifier: $("#login-identifier").value.trim(),
+        password: $("#login-password").value,
+      }, { ignoreAuthError: true });
+      $("#login-password").value = "";
+      await onAuthenticated(res.user);
+    } catch (err) {
+      showAuthError(err.message || "Invalid username/email or password.");
+    } finally {
+      btn.disabled = false; btn.textContent = "Sign in";
+    }
+  });
+
+  $("#register-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").hidden = true;
+    const btn = $("#btn-register");
+    btn.disabled = true; btn.textContent = "Creating account…";
+    try {
+      const res = await api.post("/api/auth/register", {
+        full_name: $("#reg-fullname").value.trim(),
+        username: $("#reg-username").value.trim().toLowerCase(),
+        email: $("#reg-email").value.trim().toLowerCase(),
+        password: $("#reg-password").value,
+      }, { ignoreAuthError: true });
+      $("#reg-password").value = "";
+      toast("Account created", `Welcome, ${res.user.full_name}.`, "ok");
+      await onAuthenticated(res.user);
+    } catch (err) {
+      showAuthError(err.message || "Could not create the account.");
+    } finally {
+      btn.disabled = false; btn.textContent = "Create account";
+    }
+  });
+
+  $("#btn-logout").addEventListener("click", async () => {
+    try { await api.post("/api/auth/logout", {}, { ignoreAuthError: true }); } catch (_) { /* clear client view regardless */ }
+    state.user = null;
+    state.sample = null;
+    state.settings = null;
+    api.setCsrfToken("");
+    $("#review-pip").hidden = true;
+    showAuthGate("You have been signed out.");
+  });
+
+  api.setUnauthorizedHandler((err) => {
+    if (!state.user) return;
+    state.pendingHash = location.hash || "#/analyze";
+    state.user = null;
+    state.sample = null;
+    api.setCsrfToken("");
+    showAuthGate(err.code === "session_expired"
+      ? "Your session has expired. Please sign in again."
+      : "Please sign in to continue.");
+  });
+
+  /* ================================================================ boot = */
+  (async function boot() {
+    if (isDemoHash()) {
+      await enterDemo();
+      return;
+    }
+    try {
+      const me = await api.get("/api/auth/me", { ignoreAuthError: true });
+      await onAuthenticated(me.user);
+    } catch (err) {
+      if (err.code === "session_expired") {
+        showAuthGate("Your session has expired. Please sign in again.");
+      } else {
+        showAuthGate();
+      }
+      loadStatus();
+    }
+    setInterval(() => { if (state.user) loadStatus(); }, 60000);
   })();
 })();

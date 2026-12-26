@@ -8,9 +8,11 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from backend.auth import require_owned_sample, require_user, require_user_mutation
+from backend.config import get_settings
 from backend.database import get_db
-from backend.models import Sample
-from backend.services import analysis_service
+from backend.models import Sample, User
+from backend.services import analysis_service, storage
 from backend.services.analysis_service import stage_log_of
 from backend.services.serializers import sample_detail, sample_summary
 from backend.services.validation import validate_image_upload
@@ -56,6 +58,7 @@ def _num(v: str | None, lo: float | None = None, hi: float | None = None, name: 
 async def upload_and_analyse(
     background: BackgroundTasks,
     db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(require_user_mutation)],
     file: UploadFile = File(...),
     location: str | None = Form(None),
     latitude: str | None = Form(None),
@@ -63,7 +66,7 @@ async def upload_and_analyse(
     sample_type: str | None = Form(None),
     image_source: str | None = Form(None),
     collected_at: str | None = Form(None),
-    analyst: str | None = Form(None),
+    analyst: str | None = Form(None),  # accepted for backwards compatibility, NEVER used for ownership
     notes: str | None = Form(None),
     threshold: str | None = Form(None),
     temperature_c: str | None = Form(None),
@@ -75,15 +78,24 @@ async def upload_and_analyse(
     batch_id: str | None = Form(None),
     frame_mode: str | None = Form(None),
 ):
-    """Validate the image, create the sample and start the analysis in the background.
-
-    Poll ``GET /api/analysis/{sample_id}/progress`` until ``status`` is ``completed``.
-
-    ``frame_mode`` is used when a trained classifier is registered: ``single`` reads
-    the whole image as one organism, ``field`` locates organisms first, ``auto``
-    (default) decides from the image size.
-    """
+    """Validate the image, create the sample owned by the authenticated user and start analysis."""
+    del analyst  # explicitly ignored; ownership always binds to the authenticated user
+    s = get_settings()
+    if s.max_samples_per_user and s.max_samples_per_user > 0:
+        count = db.query(Sample.id).filter(Sample.created_by_id == user.id).count()
+        if count >= s.max_samples_per_user:
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "sample_quota_exceeded",
+                        "message": f"Account sample limit ({s.max_samples_per_user}) reached. Delete old samples first."},
+            )
     upload = await validate_image_upload(file)
+    if not storage.has_storage_headroom(len(upload.data)):
+        raise HTTPException(
+            status_code=507,
+            detail={"code": "storage_limit_exceeded",
+                    "message": "Server storage limit reached. Please remove old samples or contact the administrator."},
+        )
     meta = {
         "batch_id": _clean_batch_id(batch_id),
         "frame_mode": _clean_frame_mode(frame_mode),
@@ -91,7 +103,7 @@ async def upload_and_analyse(
         "latitude": _num(latitude, -90, 90, "latitude"), "longitude": _num(longitude, -180, 180, "longitude"),
         "sample_type": (sample_type or "").strip()[:64] or None,
         "image_source": (image_source or "").strip()[:64] or None,
-        "collected_at": collected_at, "analyst": (analyst or "").strip()[:128] or None,
+        "collected_at": collected_at,
         "notes": (notes or "").strip()[:2000] or None,
         "threshold": _num(threshold, 0.05, 0.99, "threshold"),
         "temperature_c": _num(temperature_c, -5, 60, "temperature_c"), "ph": _num(ph, 0, 14, "ph"),
@@ -99,7 +111,7 @@ async def upload_and_analyse(
         "dissolved_oxygen_mgl": _num(dissolved_oxygen_mgl, 0, 50, "dissolved_oxygen_mgl"),
         "turbidity_ntu": _num(turbidity_ntu, 0, 10000, "turbidity_ntu"), "depth_m": _num(depth_m, 0, 12000, "depth_m"),
     }
-    sample = analysis_service.create_sample(db, upload, meta)
+    sample = analysis_service.create_sample(db, upload, meta, owner_user=user)
     background.add_task(analysis_service.run_analysis, sample.id)
     return {"sample_id": sample.sample_id, "status": sample.status, "stages": stage_log_of(sample),
             "progress_url": f"/api/analysis/{sample.sample_id}/progress",
@@ -107,10 +119,9 @@ async def upload_and_analyse(
 
 
 @router.get("/{sample_id}/progress")
-def progress(sample_id: str, db: Annotated[Session, Depends(get_db)]):
-    s = db.query(Sample).filter(Sample.sample_id == sample_id).first()
-    if not s:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Sample not found."})
+def progress(sample_id: str, db: Annotated[Session, Depends(get_db)],
+             user: Annotated[User, Depends(require_user)]):
+    s = require_owned_sample(db, sample_id, user)
     payload = {"sample_id": s.sample_id, "status": s.status, "current_stage": s.processing_stage,
                "stages": stage_log_of(s), "error_message": s.error_message, "processing_time_ms": s.processing_time_ms}
     if s.status == "completed":
@@ -121,9 +132,12 @@ def progress(sample_id: str, db: Annotated[Session, Depends(get_db)]):
 
 
 @router.get("/batch/{batch_id}")
-def batch_status(batch_id: str, db: Annotated[Session, Depends(get_db)]):
-    """Aggregate status of every sample uploaded with the same batch_id."""
-    rows = db.query(Sample).filter(Sample.batch_id == batch_id).order_by(Sample.created_at.asc()).all()
+def batch_status(batch_id: str, db: Annotated[Session, Depends(get_db)],
+                 user: Annotated[User, Depends(require_user)]):
+    """Aggregate status of every sample uploaded with the same batch_id by this user."""
+    rows = (db.query(Sample)
+            .filter(Sample.created_by_id == user.id, Sample.batch_id == batch_id)
+            .order_by(Sample.created_at.asc()).all())
     if not rows:
         raise HTTPException(404, detail={"code": "not_found", "message": "No samples with this batch_id."})
     from backend.services import serializers

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import threading
 import time
 
 from sqlalchemy.orm import Session
@@ -32,15 +33,27 @@ from backend.services.seed import ensure_organisms
 from backend.services.validation import ValidatedUpload
 
 log = logging.getLogger("oceaninsight.analysis")
+_analysis_sem_lock = threading.Lock()
+_analysis_sem: tuple[int, threading.Semaphore] | None = None
+
+
+def _get_analysis_semaphore() -> threading.Semaphore:
+    global _analysis_sem
+    limit = max(1, int(get_settings().max_concurrent_analyses or 1))
+    with _analysis_sem_lock:
+        if _analysis_sem is None or _analysis_sem[0] != limit:
+            _analysis_sem = (limit, threading.Semaphore(limit))
+        return _analysis_sem[1]
 
 
 def _initial_stage_log() -> list[dict]:
     return [{"stage": s, "status": "pending", "ms": None} for s in STAGES]
 
 
-def create_sample(db: Session, upload: ValidatedUpload, meta: dict) -> Sample:
-    """Persist the upload and a queued sample row; returns the sample."""
-    s = get_settings()
+def create_sample(db: Session, upload: ValidatedUpload, meta: dict, owner_user: User) -> Sample:
+    """Persist the upload and a queued sample row owned strictly by ``owner_user``."""
+    if owner_user is None or owner_user.id is None:
+        raise ValueError("Authenticated owner user is required to create a sample.")
     runtime = state.get_runtime_settings()
     for _ in range(5):
         sid = new_sample_id()
@@ -49,16 +62,8 @@ def create_sample(db: Session, upload: ValidatedUpload, meta: dict) -> Sample:
     else:  # pragma: no cover
         raise RuntimeError("Could not allocate a unique sample ID")
 
-    analyst = (meta.get("analyst") or runtime.get("analyst_name") or "").strip()
-    user = None
-    if analyst:
-        uname = analyst.lower().replace(" ", "_")[:64]
-        user = db.query(User).filter(User.username == uname).first()
-        if not user:
-            user = User(username=uname, full_name=analyst[:128], role="researcher")
-            db.add(user)
-    else:
-        user = db.query(User).filter(User.username == "researcher").first()
+    # Never assign ownership from a client-supplied analyst field; always use the authenticated user.
+    user = owner_user
 
     threshold = float(meta.get("threshold") or runtime["confidence_threshold"])
     threshold = max(0.05, min(0.99, threshold))
@@ -107,16 +112,21 @@ def create_sample(db: Session, upload: ValidatedUpload, meta: dict) -> Sample:
 
 
 def same_image_sample_pks(db: Session, sample: Sample) -> list[int]:
-    """Primary keys of OTHER samples whose original image has the same SHA-256.
+    """Primary keys of OTHER samples owned by the SAME user whose original image
+    has the same SHA-256.
 
-    The same image analysed twice is one observation. If duplicates were allowed
-    to match each other, every unknown in a re-uploaded frame would be reported
-    as a "recurring" pattern with similarity 1.0 - a false recurrence."""
+    Scoping to ``created_by_id`` prevents cross-user duplicate detection leaks.
+    """
+    if sample.created_by_id is None:
+        return []
     original = next((i for i in sample.images if i.kind == "original"), None)
     if not original or not original.checksum_sha256:
         return []
     rows = (db.query(Image.sample_pk)
-            .filter(Image.kind == "original", Image.checksum_sha256 == original.checksum_sha256,
+            .join(Sample, Sample.id == Image.sample_pk)
+            .filter(Sample.created_by_id == sample.created_by_id,
+                    Image.kind == "original",
+                    Image.checksum_sha256 == original.checksum_sha256,
                     Image.sample_pk != sample.id).distinct().all())
     return [int(r[0]) for r in rows]
 
@@ -140,24 +150,37 @@ def _set_stage(sample: Sample, stage: str, status: str, ms: float | None) -> Non
 
 
 def run_analysis(sample_pk: int) -> None:
-    """Background task: run the pipeline for a queued sample."""
-    s = get_settings()
+    """Background task: run the pipeline for a queued sample with bounded concurrency."""
+    sem = _get_analysis_semaphore()
+    with sem:
+        _run_analysis_impl(sample_pk)
+
+
+def _run_analysis_impl(sample_pk: int) -> None:
     runtime = state.get_runtime_settings()
     db = SessionLocal()
     t0 = time.perf_counter()
+    owner_user_id: int | None = None
     try:
         sample = db.get(Sample, sample_pk)
         if not sample:
             return
+        owner_user_id = sample.created_by_id
+        if owner_user_id is None:
+            raise RuntimeError("Sample has no authenticated owner")
         original = next((i for i in sample.images if i.kind == "original"), None)
         if not original:
             raise RuntimeError("Original image record missing")
         sample.status = "processing"
         duplicate_pks = same_image_sample_pks(db, sample)
         if duplicate_pks:
-            first = (db.query(Sample).filter(Sample.id.in_(duplicate_pks), Sample.duplicate_of.is_(None))
+            first = (db.query(Sample).filter(Sample.created_by_id == owner_user_id,
+                                             Sample.id.in_(duplicate_pks),
+                                             Sample.duplicate_of.is_(None))
                      .order_by(Sample.created_at.asc(), Sample.id.asc()).first()
-                     or db.query(Sample).filter(Sample.id.in_(duplicate_pks)).order_by(Sample.id.asc()).first())
+                     or db.query(Sample).filter(Sample.created_by_id == owner_user_id,
+                                                Sample.id.in_(duplicate_pks))
+                     .order_by(Sample.id.asc()).first())
             sample.duplicate_of = first.sample_id if first else None
         excluded_pks = [sample.id, *duplicate_pks]
         db.commit()
@@ -220,14 +243,16 @@ def run_analysis(sample_pk: int) -> None:
             db.add(obs)
             db.flush()
             candidates = similarity_service.find_matches(db, d.embedding, result.feature_version,
-                                                         exclude_sample_pk=excluded_pks, top_k=top_k)
+                                                         exclude_sample_pk=excluded_pks, top_k=top_k,
+                                                         owner_user_id=owner_user_id)
             similarity_service.record_matches(db, obs, candidates, threshold)
             new_observations.append(obs)
         progress("historical_matching", "done", (time.perf_counter() - t_hm) * 1000.0)
 
-        # --- knowledge boundary: measure every detection against the reference index
+        # --- knowledge boundary: measure every detection against the owner's reference index
         quality = result.extra.get("quality") or {}
-        index = boundary_index(db, result.feature_version, exclude_sample_pk=excluded_pks)
+        index = boundary_index(db, result.feature_version, exclude_sample_pk=excluded_pks,
+                               owner_user_id=owner_user_id)
         thresholds = {k: runtime[k] for k in novelty.DEFAULT_THRESHOLDS if k in runtime}
         boundary_counts: dict[str, int] = {}
         for row, d in det_rows:
@@ -245,7 +270,8 @@ def run_analysis(sample_pk: int) -> None:
         if stats:
             sample.image_stats_json = json.dumps(stats)
             reference = [json.loads(r[0]) for r in db.query(Sample.image_stats_json)
-                         .filter(Sample.status == "completed", Sample.id != sample.id,
+                         .filter(Sample.created_by_id == owner_user_id,
+                                 Sample.status == "completed", Sample.id != sample.id,
                                  Sample.image_stats_json.isnot(None))
                          .order_by(Sample.created_at.desc()).limit(200).all()]
             sample.domain_shift_json = json.dumps(
@@ -271,7 +297,7 @@ def run_analysis(sample_pk: int) -> None:
         sample.processing_stage = "completed"
         db.commit()
         from backend.services import discovery_service
-        discovery_service.invalidate()
+        discovery_service.invalidate(owner_user_id)
         log.info("Sample %s completed: %s", sample.sample_id, result.counts)
     except Exception as exc:  # noqa: BLE001
         log.exception("Analysis failed for sample pk=%s", sample_pk)
@@ -315,26 +341,22 @@ def stage_log_of(sample: Sample) -> list[dict]:
         return _initial_stage_log()
 
 
-def boundary_index(db: Session, feature_version: str, exclude_sample_pk=None) -> novelty.ReferenceIndex:
-    """Build the knowledge-boundary index.
-
-    CRITICAL: the reference pool contains ONLY detections whose
-    ``verification_state`` is in ``VerificationState.REFERENCE_STATES``. Every
-    other embedded detection goes into the observation pool, which can supply
-    density and recurrence signals but never identity evidence. Rejected
-    detections are excluded from both pools — a human has said they are not
-    organisms, so they should not shape the feature space at all.
-    """
+def boundary_index(db: Session, feature_version: str, exclude_sample_pk=None,
+                   owner_user_id: int | None = None) -> novelty.ReferenceIndex:
+    """Build the knowledge-boundary index strictly scoped to ``owner_user_id``."""
+    if owner_user_id is None:
+        return novelty.ReferenceIndex.build(feature_version, [])
     q = (db.query(Detection.id, Detection.label, Detection.is_unknown, Detection.embedding_json,
                   Detection.verification_state, Detection.verified_label)
-         .filter(Detection.feature_version == feature_version, Detection.embedding_json.isnot(None),
+         .join(Sample, Sample.id == Detection.sample_pk)
+         .filter(Sample.created_by_id == owner_user_id,
+                 Sample.duplicate_of.is_(None),
+                 Detection.feature_version == feature_version,
+                 Detection.embedding_json.isnot(None),
                  Detection.verification_state != VerificationState.REJECTED))
     excluded = similarity_service._as_pk_list(exclude_sample_pk)
     if excluded:
         q = q.filter(Detection.sample_pk.notin_(excluded))
-    # duplicates of an image are one observation: keep only the first copy in the
-    # pools, otherwise a re-upload would raise density and recurrence for others
-    q = q.join(Sample, Sample.id == Detection.sample_pk).filter(Sample.duplicate_of.is_(None))
     rows = []
     for det_id, label, is_unknown, emb, vstate, verified in q.all():
         # a verified label supersedes the AI label for reference purposes
@@ -345,15 +367,14 @@ def boundary_index(db: Session, feature_version: str, exclude_sample_pk=None) ->
     return novelty.ReferenceIndex.build(feature_version, rows)
 
 
-def reference_library_size(db: Session, feature_version: str) -> int:
-    """Number of observations eligible as reference material.
-
-    Mirrors the promotion rule in ``boundary_index``: a detection the AI marked
-    Unknown but a human confirmed with a class label IS reference material — the
-    human's verdict supersedes the model's, which is the whole point of review.
-    """
+def reference_library_size(db: Session, feature_version: str, owner_user_id: int | None = None) -> int:
+    """Number of observations eligible as reference material for ``owner_user_id``."""
+    if owner_user_id is None:
+        return 0
     return (db.query(Detection)
-            .filter(Detection.feature_version == feature_version,
+            .join(Sample, Sample.id == Detection.sample_pk)
+            .filter(Sample.created_by_id == owner_user_id,
+                    Detection.feature_version == feature_version,
                     Detection.embedding_json.isnot(None),
                     Detection.verified_label.isnot(None),
                     Detection.verification_state.in_(VerificationState.REFERENCE_STATES))

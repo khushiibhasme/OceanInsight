@@ -474,7 +474,10 @@ def build_report(db: Session, sample: Sample) -> Report:
         story.append(Spacer(1, 8))
 
     # ---- 7. trend --------------------------------------------------------------
-    hist = (db.query(Sample).filter(Sample.status == "completed", Sample.created_at <= sample.created_at)
+    hist = (db.query(Sample)
+            .filter(Sample.created_by_id == sample.created_by_id,
+                    Sample.status == "completed",
+                    Sample.created_at <= sample.created_at)
             .order_by(Sample.created_at.desc()).limit(8).all())[::-1]
     if len(hist) >= 2:
         story.append(_section(f"7. HISTORICAL TREND (LAST {len(hist)} SAMPLES)", st))

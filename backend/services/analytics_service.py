@@ -15,9 +15,9 @@ from backend.services.seed import class_order, color_for, group_of
 CLASS_ORDER = ["Diatom", "Copepod", "Dinoflagellate", "Cyanobacteria", "Other", "Unknown"]
 
 
-def _completed(db: Session, location: str | None = None, date_from: dt.datetime | None = None,
-               date_to: dt.datetime | None = None):
-    q = db.query(Sample).filter(Sample.status == "completed")
+def _completed(db: Session, owner_user_id: int, location: str | None = None,
+               date_from: dt.datetime | None = None, date_to: dt.datetime | None = None):
+    q = db.query(Sample).filter(Sample.created_by_id == owner_user_id, Sample.status == "completed")
     if location:
         q = q.filter(Sample.location_name == location)
     if date_from:
@@ -27,17 +27,24 @@ def _completed(db: Session, location: str | None = None, date_from: dt.datetime 
     return q
 
 
-def overview(db: Session) -> dict:
-    total_samples = db.query(func.count(Sample.id)).scalar() or 0
-    completed = db.query(func.count(Sample.id)).filter(Sample.status == "completed").scalar() or 0
-    dets = db.query(func.count(Detection.id)).scalar() or 0
-    unknown = db.query(func.count(Detection.id)).filter(Detection.is_unknown.is_(True)).scalar() or 0
-    flagged = db.query(func.count(Detection.id)).filter(Detection.requires_review.is_(True)).scalar() or 0
-    mean_conf = db.query(func.avg(Detection.confidence)).scalar()
-    recurring = (db.query(func.count(UnknownObservation.id))
-                 .filter(UnknownObservation.match_count >= 1).scalar() or 0)
-    locations = [r[0] for r in db.query(Sample.location_name).filter(Sample.location_name.isnot(None)).distinct().all()]
-    last = db.query(Sample).filter(Sample.status == "completed").order_by(Sample.created_at.desc()).first()
+def overview(db: Session, owner_user_id: int) -> dict:
+    total_samples = db.query(func.count(Sample.id)).filter(Sample.created_by_id == owner_user_id).scalar() or 0
+    completed = db.query(func.count(Sample.id)).filter(
+        Sample.created_by_id == owner_user_id, Sample.status == "completed").scalar() or 0
+    dets = (db.query(func.count(Detection.id)).join(Sample, Sample.id == Detection.sample_pk)
+            .filter(Sample.created_by_id == owner_user_id).scalar() or 0)
+    unknown = (db.query(func.count(Detection.id)).join(Sample, Sample.id == Detection.sample_pk)
+               .filter(Sample.created_by_id == owner_user_id, Detection.is_unknown.is_(True)).scalar() or 0)
+    flagged = (db.query(func.count(Detection.id)).join(Sample, Sample.id == Detection.sample_pk)
+               .filter(Sample.created_by_id == owner_user_id, Detection.requires_review.is_(True)).scalar() or 0)
+    mean_conf = (db.query(func.avg(Detection.confidence)).join(Sample, Sample.id == Detection.sample_pk)
+                 .filter(Sample.created_by_id == owner_user_id).scalar())
+    recurring = (db.query(func.count(UnknownObservation.id)).join(Sample, Sample.id == UnknownObservation.sample_pk)
+                 .filter(Sample.created_by_id == owner_user_id, UnknownObservation.match_count >= 1).scalar() or 0)
+    locations = [r[0] for r in db.query(Sample.location_name).filter(
+        Sample.created_by_id == owner_user_id, Sample.location_name.isnot(None)).distinct().all()]
+    last = (db.query(Sample).filter(Sample.created_by_id == owner_user_id, Sample.status == "completed")
+            .order_by(Sample.created_at.desc()).first())
     return {
         "samples": total_samples, "completed_samples": completed, "detections": dets,
         "identified": dets - unknown, "unknown": unknown, "flagged": flagged,
@@ -48,9 +55,10 @@ def overview(db: Session) -> dict:
     }
 
 
-def distribution(db: Session, location: str | None = None) -> dict:
+def distribution(db: Session, owner_user_id: int, location: str | None = None) -> dict:
     q = (db.query(Detection.label, func.count(Detection.id))
-         .join(Sample, Sample.id == Detection.sample_pk).filter(Sample.status == "completed"))
+         .join(Sample, Sample.id == Detection.sample_pk)
+         .filter(Sample.created_by_id == owner_user_id, Sample.status == "completed"))
     if location:
         q = q.filter(Sample.location_name == location)
     rows = dict(q.group_by(Detection.label).all())
@@ -60,8 +68,8 @@ def distribution(db: Session, location: str | None = None) -> dict:
             "total": int(sum(rows.values()))}
 
 
-def timeseries(db: Session, location: str | None = None, limit: int = 60) -> dict:
-    samples = _completed(db, location).order_by(Sample.created_at.desc()).limit(limit).all()[::-1]
+def timeseries(db: Session, owner_user_id: int, location: str | None = None, limit: int = 60) -> dict:
+    samples = _completed(db, owner_user_id, location).order_by(Sample.created_at.desc()).limit(limit).all()[::-1]
     order = class_order()
     per_class: dict[str, list[int]] = {c: [] for c in order}
     for s in samples:
@@ -81,8 +89,10 @@ def timeseries(db: Session, location: str | None = None, limit: int = 60) -> dic
     }
 
 
-def confidence_histogram(db: Session, bins: int = 10) -> dict:
-    vals = [r[0] for r in db.query(Detection.confidence).all()]
+def confidence_histogram(db: Session, owner_user_id: int, bins: int = 10) -> dict:
+    vals = [r[0] for r in db.query(Detection.confidence)
+            .join(Sample, Sample.id == Detection.sample_pk)
+            .filter(Sample.created_by_id == owner_user_id).all()]
     edges = [i / bins for i in range(bins + 1)]
     counts = [0] * bins
     for v in vals:
@@ -92,16 +102,18 @@ def confidence_histogram(db: Session, bins: int = 10) -> dict:
     return {"labels": labels, "values": counts, "n": len(vals)}
 
 
-def recurring_unknowns(db: Session, limit: int = 60) -> dict:
+def recurring_unknowns(db: Session, owner_user_id: int, limit: int = 60) -> dict:
     """Per sample: unknown observations, and how many had a historical match above threshold."""
-    samples = _completed(db).order_by(Sample.created_at.desc()).limit(limit).all()[::-1]
+    samples = _completed(db, owner_user_id).order_by(Sample.created_at.desc()).limit(limit).all()[::-1]
     out_labels, unknown_counts, matched_counts = [], [], []
     for s in samples:
         obs = s.unknown_observations
         out_labels.append(s.created_at.isoformat())
         unknown_counts.append(len(obs))
         matched_counts.append(sum(1 for o in obs if o.match_count >= 1))
-    top = (db.query(UnknownObservation).filter(UnknownObservation.match_count >= 1)
+    top = (db.query(UnknownObservation)
+           .join(Sample, Sample.id == UnknownObservation.sample_pk)
+           .filter(Sample.created_by_id == owner_user_id, UnknownObservation.match_count >= 1)
            .order_by(UnknownObservation.match_count.desc(), UnknownObservation.best_similarity.desc()).limit(8).all())
     return {
         "labels": out_labels, "sample_ids": [s.sample_id for s in samples],
@@ -131,13 +143,14 @@ def compare_samples(db: Session, a: Sample, b: Sample) -> dict:
     }
 
 
-def alerts(db: Session, limit_samples: int = 5) -> list[dict]:
-    """Alerts derived from the most recent completed samples and system state."""
+def alerts(db: Session, owner_user_id: int, limit_samples: int = 5) -> list[dict]:
+    """Alerts derived from the authenticated user's recent samples and system state."""
     out: list[dict] = []
     if state.model_manager.mode == "DEMO":
         out.append({"level": "warning", "code": "demo_mode", "title": "Demo mode active",
                     "text": "No trained marine model is loaded. Labels are provisional heuristic suggestions."})
-    recent = db.query(Sample).filter(Sample.status == "completed").order_by(Sample.created_at.desc()).limit(limit_samples).all()
+    recent = (db.query(Sample).filter(Sample.created_by_id == owner_user_id, Sample.status == "completed")
+              .order_by(Sample.created_at.desc()).limit(limit_samples).all())
     for s in recent:
         if s.unknown_count:
             recurring = [o for o in s.unknown_observations if o.match_count >= 1]
@@ -155,11 +168,15 @@ def alerts(db: Session, limit_samples: int = 5) -> list[dict]:
             out.append({"level": "warning", "code": "high_unknown_fraction", "sample_id": s.sample_id,
                         "title": f"High unknown fraction in {s.sample_id}",
                         "text": f"{round(100 * s.unknown_count / s.total_count)}% of detections unidentified."})
-    failed = db.query(Sample).filter(Sample.status == "failed").order_by(Sample.created_at.desc()).limit(2).all()
+    failed = (db.query(Sample).filter(Sample.created_by_id == owner_user_id, Sample.status == "failed")
+              .order_by(Sample.created_at.desc()).limit(2).all())
     for s in failed:
         out.append({"level": "danger", "code": "analysis_failed", "sample_id": s.sample_id,
                     "title": f"Analysis failed for {s.sample_id}", "text": s.error_message or "Unknown error."})
-    matches = (db.query(HistoricalMatch).filter(HistoricalMatch.above_threshold.is_(True))
+    matches = (db.query(HistoricalMatch)
+               .join(UnknownObservation, UnknownObservation.id == HistoricalMatch.query_observation_id)
+               .join(Sample, Sample.id == UnknownObservation.sample_pk)
+               .filter(Sample.created_by_id == owner_user_id, HistoricalMatch.above_threshold.is_(True))
                .order_by(HistoricalMatch.created_at.desc()).limit(1).all())
     if matches:
         m = matches[0]

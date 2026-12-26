@@ -149,7 +149,8 @@ def test_confirm_review_is_audited_and_changes_the_display_label(client, seeded)
     body = r.json()
     assert body["review"]["previous_label"] == det["label"]
     assert body["review"]["previous_confidence"] == det["confidence"]
-    assert body["review"]["reviewer"] == "Dr Test"
+    # Authenticated user identity is authoritative; client-supplied reviewer name cannot spoof it.
+    assert body["review"]["reviewer"] == "Suite Admin"
     assert body["detection"]["verification_state"] == "HUMAN_VERIFIED"
     assert body["detection"]["verified"] is True
     assert body["review"]["resulting_state"] == "HUMAN_VERIFIED"
@@ -177,7 +178,7 @@ def test_review_state_machine(client, seeded):
     r = client.post("/api/reviews", json={"detection_id": items[3]["id"], "action": "confirm",
                                           "label": "Copepod", "reviewer": "Prof Expert", "reviewer_role": "expert"})
     assert r.json()["detection"]["verification_state"] == "EXPERT_VERIFIED"
-    assert r.json()["detection"]["verified_by"] == "Prof Expert"
+    assert r.json()["detection"]["verified_by"] == "Suite Admin"
 
     # relabel changes the verified label without touching the AI prediction
     r = client.post("/api/reviews", json={"detection_id": items[4]["id"], "action": "relabel",

@@ -40,8 +40,9 @@ from backend.services.storage import url_for
 
 MIN_POINTS = 4
 MIN_SAMPLES = 3
+_MAX_CACHE_ENTRIES = 64
 _lock = threading.Lock()
-_cache: dict = {"key": None, "payload": None}
+_cache: dict[tuple[int, str], tuple[tuple, dict]] = {}
 
 
 # --------------------------------------------------------------------------- maths
@@ -98,11 +99,12 @@ def dbscan(dist: np.ndarray, eps: float, min_samples: int = MIN_SAMPLES) -> np.n
 
 
 # ------------------------------------------------------------------------ loading
-def _rows(db: Session, feature_version: str) -> list[dict]:
+def _rows(db: Session, feature_version: str, owner_user_id: int) -> list[dict]:
     q = (db.query(Detection, Sample.sample_id, Sample.created_at, Sample.collected_at, Sample.location_name,
                   Sample.model_version, Sample.model_mode)
          .join(Sample, Sample.id == Detection.sample_pk)
-         .filter(Sample.status == "completed", Sample.duplicate_of.is_(None),
+         .filter(Sample.created_by_id == owner_user_id,
+                 Sample.status == "completed", Sample.duplicate_of.is_(None),
                  Detection.feature_version == feature_version,
                  Detection.embedding_json.isnot(None),
                  Detection.verification_state != VerificationState.REJECTED)
@@ -124,24 +126,36 @@ def _rows(db: Session, feature_version: str) -> list[dict]:
     return out
 
 
-def _cache_key(db: Session, feature_version: str) -> tuple:
-    n, mx = db.query(func.count(Detection.id), func.max(Detection.id)).filter(
-        Detection.feature_version == feature_version, Detection.embedding_json.isnot(None)).one()
-    reviews = db.query(func.count(Detection.id)).filter(
-        Detection.verification_state != VerificationState.UNVERIFIED).scalar() or 0
-    return (feature_version, int(n or 0), int(mx or 0), int(reviews))
+def _cache_key(db: Session, feature_version: str, owner_user_id: int) -> tuple:
+    n, mx = (db.query(func.count(Detection.id), func.max(Detection.id))
+             .join(Sample, Sample.id == Detection.sample_pk)
+             .filter(Sample.created_by_id == owner_user_id,
+                     Detection.feature_version == feature_version,
+                     Detection.embedding_json.isnot(None)).one())
+    reviews = (db.query(func.count(Detection.id))
+               .join(Sample, Sample.id == Detection.sample_pk)
+               .filter(Sample.created_by_id == owner_user_id,
+                       Detection.verification_state != VerificationState.UNVERIFIED).scalar() or 0)
+    return (owner_user_id, feature_version, int(n or 0), int(mx or 0), int(reviews))
 
 
 # --------------------------------------------------------------------------- api
-def build_map(db: Session, feature_version: str) -> dict:
-    key = _cache_key(db, feature_version)
+def build_map(db: Session, feature_version: str, owner_user_id: int | None = None) -> dict:
+    if owner_user_id is None:
+        return {"feature_version": feature_version, "n": 0, "available": False, "points": [], "clusters": [],
+                "message": "Authentication required."}
+    slot = (owner_user_id, feature_version)
+    key = _cache_key(db, feature_version, owner_user_id)
     with _lock:
-        if _cache["key"] == key and _cache["payload"] is not None:
-            return _cache["payload"]
-    rows = _rows(db, feature_version)
+        cached = _cache.get(slot)
+        if cached and cached[0] == key:
+            return cached[1]
+    rows = _rows(db, feature_version, owner_user_id)
     payload = _compute(rows, feature_version)
     with _lock:
-        _cache["key"], _cache["payload"] = key, payload
+        if len(_cache) >= _MAX_CACHE_ENTRIES and slot not in _cache:
+            _cache.pop(next(iter(_cache)), None)
+        _cache[slot] = (key, payload)
     return payload
 
 
@@ -222,14 +236,19 @@ def _compute(rows: list[dict], feature_version: str) -> dict:
             "novelty_clusters": sum(1 for c in clusters if c["kind"] == "novelty")}
 
 
-def observation_detail(db: Session, detection_id: int, k: int = 6) -> dict | None:
-    det = db.get(Detection, detection_id)
+def observation_detail(db: Session, detection_id: int, owner_user_id: int | None = None, k: int = 6) -> dict | None:
+    if owner_user_id is None:
+        return None
+    det = (db.query(Detection)
+           .join(Sample, Sample.id == Detection.sample_pk)
+           .filter(Detection.id == detection_id, Sample.created_by_id == owner_user_id)
+           .first())
     if not det:
         return None
-    payload = build_map(db, det.feature_version) if det.feature_version else None
+    payload = build_map(db, det.feature_version, owner_user_id) if det.feature_version else None
     neighbours: list[dict] = []
     if det.embedding_json and payload and payload.get("available"):
-        rows = _rows(db, det.feature_version)
+        rows = _rows(db, det.feature_version, owner_user_id)
         mat = _normalise(np.asarray([r["embedding"] for r in rows], dtype=np.float32))
         me = [i for i, r in enumerate(rows) if r["id"] == det.id]
         if me:
@@ -250,16 +269,20 @@ def observation_detail(db: Session, detection_id: int, k: int = 6) -> dict | Non
     return {"neighbours": neighbours, "cluster": cluster}
 
 
-def invalidate() -> None:
+def invalidate(owner_user_id: int | None = None) -> None:
     with _lock:
-        _cache["key"], _cache["payload"] = None, None
+        if owner_user_id is None:
+            _cache.clear()
+        else:
+            for k in [k for k in _cache if k[0] == owner_user_id]:
+                _cache.pop(k, None)
 
 
 def sample_clusters(db: Session, sample: Sample) -> list[dict]:
     """Clusters that contain at least one detection of this sample."""
-    if not sample.feature_version:
+    if not sample.feature_version or sample.created_by_id is None:
         return []
-    payload = build_map(db, sample.feature_version)
+    payload = build_map(db, sample.feature_version, sample.created_by_id)
     if not payload.get("available"):
         return []
     ids = {d.id for d in sample.detections}

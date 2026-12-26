@@ -1,0 +1,58 @@
+# Render Blueprint for OceanInsight (Safe Read-Only Portfolio Demo Configuration)
+#
+# IMPORTANT:
+# Render Free has an EPHEMERAL local filesystem. SQLite files, user accounts,
+# uploaded images, crops and generated PDF reports are WIPED on every redeploy
+# or container restart. Do NOT treat SQLite-based accounts or uploads on Render
+# Free as durable.
+#
+# This blueprint defaults to OI_ALLOW_REGISTRATION=false and OI_DEMO_ENABLED=true
+# so visitors can safely explore the read-only Portfolio Demo using the bundled
+# phytoplankton examples without creating accounts or losing uploaded data.
+#
+# For persistent real-user accounts & uploads in production, see docs/DEPLOYMENT.md.
+
+services:
+  - type: web
+    name: oceaninsight
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python -m backend.init_db && python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /api/system/health
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7
+      - key: OI_ENVIRONMENT
+        value: production
+      - key: OI_LOG_LEVEL
+        value: info
+      - key: OI_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: OI_COOKIE_SECURE
+        value: "true"
+      - key: OI_COOKIE_SAMESITE
+        value: lax
+      - key: OI_ALLOW_REGISTRATION
+        value: "false"
+      - key: OI_DEMO_ENABLED
+        value: "true"
+      - key: OI_DB_ENGINE
+        value: sqlite
+      - key: OI_SQLITE_PATH
+        value: database/oceaninsight.db
+      - key: OI_MAX_UPLOAD_MB
+        value: "10"
+      - key: OI_MAX_REQUEST_BODY_MB
+        value: "12"
+      - key: OI_MAX_JSON_BODY_MB
+        value: "2"
+      - key: OI_MAX_IMAGE_PIXELS
+        value: "20000000"
+      - key: OI_MAX_CONCURRENT_ANALYSES
+        value: "1"
+      - key: OI_MAX_STORAGE_MB
+        value: "150"
+      - key: OI_MAX_SAMPLES_PER_USER
+        value: "25"

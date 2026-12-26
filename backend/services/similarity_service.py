@@ -29,10 +29,20 @@ def _as_pk_list(exclude) -> list[int]:
     return [int(x) for x in exclude]
 
 
-def _load_index(db: Session, feature_version: str, exclude_sample_pk) -> tuple[list[UnknownObservation], np.ndarray]:
+def _load_index(db: Session, feature_version: str, exclude_sample_pk,
+                owner_user_id: int | None = None) -> tuple[list[UnknownObservation], np.ndarray]:
     """``exclude_sample_pk`` is one primary key or an iterable of them: the sample
-    being analysed plus every sample that holds the same image (duplicates)."""
-    q = db.query(UnknownObservation).filter(UnknownObservation.feature_version == feature_version)
+    being analysed plus every sample that holds the same image (duplicates).
+
+    ``owner_user_id`` MUST be provided in multi-user mode so observations from
+    other accounts are never indexed or leaked.
+    """
+    q = (db.query(UnknownObservation)
+         .join(Sample, Sample.id == UnknownObservation.sample_pk)
+         .filter(UnknownObservation.feature_version == feature_version))
+    if owner_user_id is None:
+        return [], np.zeros((0, 0), np.float32)
+    q = q.filter(Sample.created_by_id == owner_user_id)
     excluded = _as_pk_list(exclude_sample_pk)
     if excluded:
         q = q.filter(UnknownObservation.sample_pk.notin_(excluded))
@@ -46,8 +56,8 @@ def _load_index(db: Session, feature_version: str, exclude_sample_pk) -> tuple[l
 
 
 def find_matches(db: Session, embedding: np.ndarray, feature_version: str, exclude_sample_pk,
-                 top_k: int = 5) -> list[MatchCandidate]:
-    rows, mat = _load_index(db, feature_version, exclude_sample_pk)
+                 top_k: int = 5, owner_user_id: int | None = None) -> list[MatchCandidate]:
+    rows, mat = _load_index(db, feature_version, exclude_sample_pk, owner_user_id=owner_user_id)
     if not rows:
         return []
     q = np.asarray(embedding, dtype=np.float32)
