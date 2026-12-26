@@ -14,11 +14,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ai.classifier import KNOWN_CLASSES
-from backend.services import analysis_service
 from backend import state
+from backend.auth import is_expert_reviewer, require_user, require_user_mutation
 from backend.database import get_db
-from backend.models import Detection, Review, Sample, VerificationState
-from backend.services import discovery_service
+from backend.models import Detection, Review, Sample, User, VerificationState
+from backend.services import analysis_service, discovery_service
 from backend.services.serializers import detection_dict, sample_summary
 from backend.services.storage import url_for
 
@@ -26,27 +26,40 @@ log = logging.getLogger("oceaninsight.review")
 router = APIRouter(prefix="/api", tags=["discovery"])
 
 
+def _owned_detection(db: Session, detection_id: int, user: User) -> Detection:
+    det = (db.query(Detection)
+           .join(Sample, Sample.id == Detection.sample_pk)
+           .filter(Detection.id == detection_id, Sample.created_by_id == user.id)
+           .first())
+    if not det:
+        raise HTTPException(404, detail={"code": "not_found", "message": "Observation not found."})
+    return det
+
+
 # ----------------------------------------------------------------- discovery
 @router.get("/discovery/map")
-def discovery_map(db: Annotated[Session, Depends(get_db)], feature_version: str | None = None):
+def discovery_map(db: Annotated[Session, Depends(get_db)],
+                  user: Annotated[User, Depends(require_user)],
+                  feature_version: str | None = None):
     fv = feature_version or state.model_manager.embedder.version
-    return discovery_service.build_map(db, fv)
+    return discovery_service.build_map(db, fv, owner_user_id=user.id)
 
 
 @router.get("/discovery/clusters")
-def discovery_clusters(db: Annotated[Session, Depends(get_db)], feature_version: str | None = None):
+def discovery_clusters(db: Annotated[Session, Depends(get_db)],
+                       user: Annotated[User, Depends(require_user)],
+                       feature_version: str | None = None):
     fv = feature_version or state.model_manager.embedder.version
-    payload = discovery_service.build_map(db, fv)
+    payload = discovery_service.build_map(db, fv, owner_user_id=user.id)
     return {"available": payload.get("available", False), "clusters": payload.get("clusters", []),
             "message": payload.get("message"), "feature_version": fv}
 
 
 @router.get("/discovery/observation/{detection_id}")
-def discovery_observation(detection_id: int, db: Annotated[Session, Depends(get_db)]):
-    det = db.get(Detection, detection_id)
-    if not det:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Observation not found."})
-    extra = discovery_service.observation_detail(db, detection_id) or {}
+def discovery_observation(detection_id: int, db: Annotated[Session, Depends(get_db)],
+                          user: Annotated[User, Depends(require_user)]):
+    det = _owned_detection(db, detection_id, user)
+    extra = discovery_service.observation_detail(db, detection_id, owner_user_id=user.id) or {}
     s = det.sample
     return {
         **detection_dict(det),
@@ -90,12 +103,15 @@ def review_dict(r: Review) -> dict:
 
 
 @router.get("/reviews/queue")
-def review_queue(db: Annotated[Session, Depends(get_db)], limit: int = Query(40, ge=1, le=200),
+def review_queue(db: Annotated[Session, Depends(get_db)],
+                 user: Annotated[User, Depends(require_user)],
+                 limit: int = Query(40, ge=1, le=200),
                  status: str | None = Query(None, pattern="^[A-Z_]{4,24}$"),
                  priority: str | None = Query(None, pattern="^(high|novelty|low_confidence|potential_ood|recurring|low_quality|unresolved)$"),
                  sample_id: str | None = None):
     q = (db.query(Detection).join(Sample, Sample.id == Detection.sample_pk)
-         .filter(Sample.status == "completed", Sample.duplicate_of.is_(None),
+         .filter(Sample.created_by_id == user.id,
+                 Sample.status == "completed", Sample.duplicate_of.is_(None),
                  Detection.verification_state.notin_(VerificationState.SETTLED))
          .filter((Detection.requires_review.is_(True)) | (Detection.is_unknown.is_(True))
                  | (Detection.boundary_status.in_(NEEDS_REVIEW_STATUSES))))
@@ -120,13 +136,18 @@ def review_queue(db: Annotated[Session, Depends(get_db)], limit: int = Query(40,
         item["model_version"] = d.sample.model_version
         item["priority"] = priority_of(d)
         items.append(item)
-    verified = db.query(Detection).filter(Detection.verification_state.in_(VerificationState.REFERENCE_STATES)).count()
-    rejected = db.query(Detection).filter(Detection.verification_state == VerificationState.REJECTED).count()
+    verified = (db.query(Detection).join(Sample, Sample.id == Detection.sample_pk)
+                .filter(Sample.created_by_id == user.id,
+                        Detection.verification_state.in_(VerificationState.REFERENCE_STATES)).count())
+    rejected = (db.query(Detection).join(Sample, Sample.id == Detection.sample_pk)
+                .filter(Sample.created_by_id == user.id,
+                        Detection.verification_state == VerificationState.REJECTED).count())
     return {"items": items, "total": total, "verified_total": verified, "rejected_total": rejected,
             "reviewed_total": verified + rejected,
-            "priorities": {k: db.query(Detection).filter(
-                Detection.verification_state.notin_(VerificationState.SETTLED),
-                Detection.boundary_status.in_(v)).count() for k, v in PRIORITY_FILTERS.items()}}
+            "priorities": {k: (db.query(Detection).join(Sample, Sample.id == Detection.sample_pk)
+                               .filter(Sample.created_by_id == user.id,
+                                       Detection.verification_state.notin_(VerificationState.SETTLED),
+                                       Detection.boundary_status.in_(v)).count()) for k, v in PRIORITY_FILTERS.items()}}
 
 
 NEEDS_REVIEW_STATUSES = ["UNCERTAIN", "VISUAL_NOVELTY", "RECURRING_NOVELTY", "POTENTIAL_OOD",
@@ -156,21 +177,14 @@ class ReviewIn(BaseModel):
     detection_id: int
     action: str = Field(pattern="^(confirm|reject|relabel|uncertain|escalate|skip)$")
     label: str | None = Field(None, max_length=64)
-    reviewer: str = Field(..., min_length=1, max_length=128)
+    reviewer: str | None = Field(None, max_length=128)  # ignored; always taken from authenticated user
     reviewer_role: str = Field("reviewer", pattern="^(reviewer|expert)$")
     note: str | None = Field(None, max_length=2000)
 
 
-def _apply_action(det: Detection, body: ReviewIn) -> tuple[str, str | None]:
-    """The verification state machine. Returns (new_state, label).
-
-    ``confirm``/``relabel`` by a reviewer reach HUMAN_VERIFIED; by an expert,
-    EXPERT_VERIFIED. Both are reference-eligible. ``reject`` marks the detection
-    as not a usable organism observation (artifact, debris, mis-detection) and
-    removes it from both the reference library and the observation pool.
-    ``uncertain`` and ``escalate`` keep it out of the reference library.
-    """
-    role_state = (VerificationState.EXPERT_VERIFIED if body.reviewer_role == "expert"
+def _apply_action(det: Detection, body: ReviewIn, effective_role: str) -> tuple[str, str | None]:
+    """The verification state machine. Returns (new_state, label)."""
+    role_state = (VerificationState.EXPERT_VERIFIED if effective_role == "expert"
                   else VerificationState.HUMAN_VERIFIED)
     if body.action in ("confirm", "relabel"):
         label = (body.label or det.label).strip()
@@ -187,7 +201,7 @@ def _apply_action(det: Detection, body: ReviewIn) -> tuple[str, str | None]:
     if body.action == "uncertain":
         return VerificationState.REVIEW_PENDING, None
     if body.action == "escalate":
-        if body.reviewer_role == "expert":
+        if effective_role == "expert":
             raise HTTPException(422, detail={"code": "already_expert",
                                              "message": "An expert review cannot be escalated further."})
         return VerificationState.REVIEW_PENDING, None
@@ -195,37 +209,55 @@ def _apply_action(det: Detection, body: ReviewIn) -> tuple[str, str | None]:
 
 
 @router.post("/reviews", status_code=201)
-def submit_review(body: ReviewIn, db: Annotated[Session, Depends(get_db)]):
-    det = db.get(Detection, body.detection_id)
-    if not det:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Detection not found."})
+def submit_review(body: ReviewIn, db: Annotated[Session, Depends(get_db)],
+                  user: Annotated[User, Depends(require_user_mutation)]):
+    det = _owned_detection(db, body.detection_id, user)
+    # Never allow impersonating another reviewer or self-assigning expert role
+    if body.reviewer_role == "expert" and not is_expert_reviewer(user):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "role_not_allowed", "message": "Only expert or admin accounts can submit expert reviews."},
+        )
+    effective_role = "expert" if body.reviewer_role == "expert" else "reviewer"
+    reviewer_name = (user.full_name or user.username).strip()[:128]
     previous_state = det.verification_state
-    new_state, label = _apply_action(det, body)
+    new_state, label = _apply_action(det, body, effective_role)
     if body.action != "skip":
         det.verification_state = new_state
         det.verified_label = label
         if new_state in VerificationState.REFERENCE_STATES:
-            det.verified_by, det.verified_at = body.reviewer.strip(), dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+            det.verified_by, det.verified_at = reviewer_name, dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         else:
             det.verified_by = det.verified_at = None
     review = Review(detection_id=det.id, sample_pk=det.sample_pk, action=body.action, label=label,
-                    resulting_state=det.verification_state, reviewer_role=body.reviewer_role,
+                    resulting_state=det.verification_state, reviewer_role=effective_role,
                     previous_label=det.label, previous_confidence=det.confidence,
                     previous_status=det.boundary_status, previous_state=previous_state,
                     model_version=det.sample.model_version, feature_version=det.feature_version,
-                    reviewer=body.reviewer.strip(), note=(body.note or "").strip() or None)
+                    reviewer=reviewer_name, note=(body.note or "").strip() or None)
     db.add(review)
     db.commit()
-    discovery_service.invalidate()  # the reference library changed
-    log.info("review action=%s detection=%s %s->%s by %s (%s)", body.action, det.id,
-             previous_state, det.verification_state, body.reviewer.strip(), body.reviewer_role)
+    discovery_service.invalidate(user.id)  # the owner's reference library changed
+    log.info("review action=%s detection=%s %s->%s by user_id=%s (%s)", body.action, det.id,
+             previous_state, det.verification_state, user.id, effective_role)
     return {"review": review_dict(review), "detection": detection_dict(det),
-            "reference_library_size": analysis_service.reference_library_size(db, det.feature_version or "")}
+            "reference_library_size": analysis_service.reference_library_size(db, det.feature_version or "", owner_user_id=user.id)}
+
+
+def _csv_safe(v):
+    if isinstance(v, str) and v and v[0] in ("=", "+", "@", "\t", "\r"):
+        return "'" + v
+    return v
 
 
 @router.get("/reviews")
-def list_reviews(db: Annotated[Session, Depends(get_db)], limit: int = Query(100, ge=1, le=500)):
-    rows = db.query(Review).order_by(Review.created_at.desc()).limit(limit).all()
+def list_reviews(db: Annotated[Session, Depends(get_db)],
+                 user: Annotated[User, Depends(require_user)],
+                 limit: int = Query(100, ge=1, le=500)):
+    rows = (db.query(Review)
+            .join(Sample, Sample.id == Review.sample_pk)
+            .filter(Sample.created_by_id == user.id)
+            .order_by(Review.created_at.desc()).limit(limit).all())
     out = []
     for r in rows:
         d = review_dict(r)
@@ -233,19 +265,24 @@ def list_reviews(db: Annotated[Session, Depends(get_db)], limit: int = Query(100
         d["crop_url"] = url_for(r.detection.crop_path) if r.detection else None
         out.append(d)
     counts = {}
-    for action, n in db.query(Review.action, __import__("sqlalchemy").func.count(Review.id)).group_by(Review.action).all():
+    for action, n in (db.query(Review.action, __import__("sqlalchemy").func.count(Review.id))
+                      .join(Sample, Sample.id == Review.sample_pk)
+                      .filter(Sample.created_by_id == user.id)
+                      .group_by(Review.action).all()):
         counts[action] = int(n)
     return {"items": out, "counts": counts}
 
 
 @router.get("/reviews/export")
-def export_verified(db: Annotated[Session, Depends(get_db)], fmt: str = Query("json", pattern="^(json|csv)$")):
-    """The VERIFIED DATASET: every human-verified detection with its crop and
-    provenance, ready to become future training data. Nothing is retrained
-    automatically — see docs/ACTIVE_LEARNING.md."""
+def export_verified(db: Annotated[Session, Depends(get_db)],
+                    user: Annotated[User, Depends(require_user)],
+                    fmt: str = Query("json", pattern="^(json|csv)$")):
+    """The authenticated user's VERIFIED DATASET (scoped strictly to their samples)."""
     rows = (db.query(Detection)
-            .filter(Detection.verification_state.in_(
-                list(VerificationState.REFERENCE_STATES) + [VerificationState.REJECTED]))
+            .join(Sample, Sample.id == Detection.sample_pk)
+            .filter(Sample.created_by_id == user.id,
+                    Detection.verification_state.in_(
+                        list(VerificationState.REFERENCE_STATES) + [VerificationState.REJECTED]))
             .order_by(Detection.id.asc()).all())
     records = []
     for d in rows:
@@ -267,23 +304,27 @@ def export_verified(db: Annotated[Session, Depends(get_db)], fmt: str = Query("j
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=list(records[0].keys()) if records else ["detection_id"])
         w.writeheader()
-        w.writerows(records)
+        w.writerows([{k: _csv_safe(v) for k, v in rec.items()} for rec in records])
         return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                                 headers={"Content-Disposition": f'attachment; filename="verified_dataset_{stamp}.csv"'})
+                                 headers={"Content-Disposition": f'attachment; filename="verified_dataset_{stamp}.csv"',
+                                          "X-Content-Type-Options": "nosniff"})
     body = json.dumps({"exported_at": dt.datetime.now(dt.timezone.utc).isoformat(), "count": len(records),
                        "records": records}, indent=2)
     return StreamingResponse(iter([body]), media_type="application/json",
-                             headers={"Content-Disposition": f'attachment; filename="verified_dataset_{stamp}.json"'})
+                             headers={"Content-Disposition": f'attachment; filename="verified_dataset_{stamp}.json"',
+                                      "X-Content-Type-Options": "nosniff"})
 
 
 # --------------------------------------------------------------- what changed
 @router.get("/analytics/what-changed")
-def what_changed(db: Annotated[Session, Depends(get_db)], sample_id: str | None = None):
-    """Evidence-backed statements about how the latest (or given) sample differs
-    from the previous one at the same location (or the previous one overall)."""
+def what_changed(db: Annotated[Session, Depends(get_db)],
+                 user: Annotated[User, Depends(require_user)],
+                 sample_id: str | None = None):
+    """Evidence-backed statements about how the latest (or given) sample owned by
+    the authenticated user differs from their previous sample."""
     from backend.services.serializers import comparison, previous_sample
 
-    q = db.query(Sample).filter(Sample.status == "completed")
+    q = db.query(Sample).filter(Sample.created_by_id == user.id, Sample.status == "completed")
     s = q.filter(Sample.sample_id == sample_id).first() if sample_id else q.order_by(Sample.created_at.desc()).first()
     if not s:
         return {"available": False, "items": [], "message": "No completed samples yet."}

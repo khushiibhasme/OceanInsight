@@ -33,7 +33,7 @@ def to_absolute(rel: str) -> Path:
 
 
 def url_for(rel_path: str | None) -> str | None:
-    """Map a stored path to the URL the API serves it under.
+    """Map a stored path to the authenticated media API URL.
 
     Stored paths are project-relative when the storage directory lives inside
     the project (the default) and absolute otherwise, so the mapping is done by
@@ -47,9 +47,50 @@ def url_for(rel_path: str | None) -> str | None:
     try:
         inside = absolute.resolve().relative_to(s.upload_path.resolve())
     except (ValueError, OSError):
-        rel = rel_path.replace("\\", "/")
-        return rel if rel.startswith("/") else "/" + rel
-    return "/uploads/" + inside.as_posix()
+        return None
+    return "/api/media/" + inside.as_posix()
+
+
+def resolve_safe_upload_path(rel_subpath: str) -> Path | None:
+    """Resolve a client-supplied path relative to ``upload_path`` safely.
+
+    Rejects path traversal, backslashes, null bytes, and paths escaping the
+    configured upload directory.
+    """
+    if not rel_subpath or "\x00" in rel_subpath or "\\" in rel_subpath:
+        return None
+    root = get_settings().upload_path.resolve()
+    try:
+        candidate = (root / rel_subpath).resolve()
+        candidate.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    return candidate
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def storage_usage_bytes() -> int:
+    s = get_settings()
+    return _dir_bytes(s.upload_path) + _dir_bytes(s.report_path)
+
+
+def has_storage_headroom(additional_bytes: int = 0) -> bool:
+    limit_mb = int(get_settings().max_storage_mb or 0)
+    if limit_mb <= 0:
+        return True
+    return storage_usage_bytes() + max(0, additional_bytes) <= limit_mb * 1024 * 1024
 
 
 def save_bytes(rel_dir: str, filename: str, data: bytes) -> str:

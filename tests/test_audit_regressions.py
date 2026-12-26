@@ -185,8 +185,10 @@ def test_samples_interrupted_by_a_restart_are_failed_not_stuck(client):
     from backend.models import Sample
     from backend.services.analysis_service import recover_interrupted
 
+    owner_id = client.get("/api/auth/me").json()["user"]["id"]
     with SessionLocal() as db:
-        db.add(Sample(sample_id="OI-STUCK-0001", status="processing", processing_stage="detection"))
+        db.add(Sample(sample_id="OI-STUCK-0001", status="processing", processing_stage="detection",
+                      created_by_id=owner_id))
         db.commit()
         assert recover_interrupted(db) == 1
         assert recover_interrupted(db) == 0          # idempotent

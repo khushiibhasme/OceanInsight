@@ -151,17 +151,32 @@
   /* -------------------------------------------------------- data helpers */
   const setFact = (k, v) => { const el = document.querySelector(`[data-fact="${k}"]`); if (el) { el.textContent = v; const ul = el.closest("ul"); if (ul) ul.hidden = false; } };
 
+  let _authenticated = false;
+
   async function loadStatus() {
     const chip = $("#nav-status");
     try {
-      const s = await api.get("/api/system/status");
+      const sess = await api.get("/api/auth/session", { ignoreAuthError: true });
+      _authenticated = !!(sess && sess.authenticated);
+      const navApp = $("#nav-app-link");
+      if (navApp) navApp.textContent = _authenticated ? "Open app" : "Sign in";
+      const s = await api.get("/api/system/status", { ignoreAuthError: true });
       window.OI.refreshSavedPage("/app", s.app.version);
       const active = s.model.mode === "ACTIVE";
       chip.className = "badge badge-ok";
       chip.innerHTML = `<span class="dot"></span>Online`;
-      setFact("samples", fmt.num(s.counts.samples));
-      setFact("detections", fmt.num(s.counts.detections));
-      setFact("unknowns", fmt.num(s.counts.unknown_observations));
+      if (_authenticated && s.counts) {
+        setFact("samples", fmt.num(s.counts.samples));
+        setFact("detections", fmt.num(s.counts.detections));
+        setFact("unknowns", fmt.num(s.counts.unknown_observations));
+      } else {
+        const d = await api.get("/api/demo/overview", { ignoreAuthError: true }).catch(() => null);
+        if (d) {
+          setFact("samples", fmt.num(d.samples));
+          setFact("detections", fmt.num(d.detections));
+          setFact("unknowns", fmt.num(d.unknown));
+        }
+      }
       setFact("engine", active ? `${s.model.model_name} v${s.model.model_version}` : "Classical");
     } catch (_) {
       chip.className = "badge badge-danger";
@@ -173,21 +188,25 @@
     startSeeIllustration();
     const set = (k, v) => { const el = document.querySelector(`[data-see="${k}"]`); if (el) el.textContent = v; };
     try {
-      const list = await api.get("/api/samples?status=completed&page_size=1");
-      const s = list.items[0];
+      const base = _authenticated ? "/api" : "/api/demo";
+      const list = await api.get(`${base}/samples${_authenticated ? "?status=completed&page_size=1" : ""}`, { ignoreAuthError: true });
+      const s = (list.items || [])[0];
       $("#see-facts").hidden = false;
       if (!s) { set("sample", "None yet"); set("total", "0"); set("ms", "Not run"); return; }
-      const d = await api.get(`/api/samples/${encodeURIComponent(s.sample_id)}`);
-      set("sample", d.sample_id); set("total", fmt.num(d.counts.total)); set("ms", fmt.ms(d.processing_time_ms));
+      const d = await api.get(`${base}/samples/${encodeURIComponent(s.sample_id)}`, { ignoreAuthError: true });
+      set("sample", d.sample_id); set("total", fmt.num(d.counts.total));
+      set("ms", d.processing_time_ms != null ? fmt.ms(d.processing_time_ms) : "Preloaded");
       renderChecks(d);
       renderBand(d.boundary);
       if (!d.images.analyzed_url) return;
       const img = $("#see-img");
       img.onload = () => {
         $("#see-canvas").hidden = true; img.hidden = false;
-        $("#see-badge").textContent = "Your latest sample";
+        $("#see-badge").textContent = _authenticated ? "Your latest sample" : "Preloaded example";
         $("#see-count").textContent = `${d.counts.total} object${d.counts.total === 1 ? "" : "s"}`;
-        $("#see-cap").textContent = `${d.sample_id}, analyzed ${fmt.dateTime(d.created_at)}. ${d.images.width} × ${d.images.height} px${d.location ? `, ${d.location}` : ""}.`;
+        $("#see-cap").textContent = _authenticated
+          ? `${d.sample_id}, analyzed ${fmt.dateTime(d.created_at)}. ${d.images.width} × ${d.images.height} px${d.location ? `, ${d.location}` : ""}.`
+          : `${d.sample_id}: read-only preloaded example image (${d.images.width} × ${d.images.height} px).`;
       };
       img.src = d.images.analyzed_url;
     } catch (_) { /* the illustration stays */ }
@@ -213,7 +232,8 @@
 
   async function loadUnderstand() {
     let dist;
-    try { dist = await api.get("/api/analytics/distribution"); } catch (_) { $("#und-empty").hidden = false; return; }
+    try { dist = await api.get(_authenticated ? "/api/analytics/distribution" : "/api/demo/analytics/distribution", { ignoreAuthError: true }); }
+    catch (_) { $("#und-empty").hidden = false; return; }
     if (!dist.total) { $("#und-empty").hidden = false; return; }
     if (!window.OI.themeCharts()) return;
     new Chart($("#und-chart"), {
@@ -225,12 +245,13 @@
 
   async function loadDiscover() {
     let payload;
-    try { payload = await api.get("/api/discovery/map"); } catch (_) { $("#disc-empty").hidden = false; return; }
+    try { payload = await api.get(_authenticated ? "/api/discovery/map" : "/api/demo/discovery/map", { ignoreAuthError: true }); }
+    catch (_) { $("#disc-empty").hidden = false; return; }
     if (!payload.available) { $("#disc-empty").hidden = false; return; }
     const map = new window.OIDiscoveryMap($("#disc-map"), { interactive: false, padding: 48 });
     map.setData(payload);
     const groups = (payload.clusters || []).length;
-    $("#disc-n").textContent = `${payload.n} observations`;
+    $("#disc-n").textContent = `${payload.n} ${_authenticated ? "observations" : "example observations"}`;
     $("#disc-clusters").textContent = `${groups} group${groups === 1 ? "" : "s"}`;
     const ev = payload.explained_variance || [];
     const kept = ev.length ? Math.round((ev[0] + (ev[1] || 0)) * 100) : null;
@@ -239,8 +260,9 @@
   }
 
   async function loadVerify() {
+    if (!_authenticated) return;
     let q;
-    try { q = await api.get("/api/reviews/queue?limit=1"); } catch (_) { return; }
+    try { q = await api.get("/api/reviews/queue?limit=1", { ignoreAuthError: true }); } catch (_) { return; }
     setFact("queue", fmt.num(q.total));
     setFact("verified", fmt.num(q.verified_total));
     setFact("verified2", fmt.num(q.verified_total));
@@ -256,8 +278,9 @@
   }
 
   async function loadTrack() {
+    if (!_authenticated) return;
     let w;
-    try { w = await api.get("/api/analytics/what-changed"); } catch (_) { return; }
+    try { w = await api.get("/api/analytics/what-changed", { ignoreAuthError: true }); } catch (_) { return; }
     const ul = $("#changes");
     if (!w.available || !w.items.length) {
       ul.innerHTML = `<li class="changes-empty">${escapeHtml(sentence(w.message || "No differences between the last two samples"))}</li>`;
@@ -269,8 +292,9 @@
   }
 
   async function loadLatestReport() {
+    if (!_authenticated) return;
     try {
-      const r = await api.get("/api/reports?limit=1");
+      const r = await api.get("/api/reports?limit=1", { ignoreAuthError: true });
       const item = (r.items || [])[0];
       if (!item) return;
       const link = $("#latest-report-link");
@@ -278,5 +302,7 @@
     } catch (_) { /* none yet */ }
   }
 
-  loadStatus(); loadSee(); loadUnderstand(); loadDiscover(); loadVerify(); loadTrack(); loadLatestReport();
+  loadStatus().then(() => {
+    loadSee(); loadUnderstand(); loadDiscover(); loadVerify(); loadTrack(); loadLatestReport();
+  });
 })();

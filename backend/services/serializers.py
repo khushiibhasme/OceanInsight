@@ -133,7 +133,7 @@ def sample_detail(db: Session, s: Sample) -> dict:
         "latitude": s.latitude, "longitude": s.longitude, "image_source": s.image_source, "notes": s.notes,
         # "single": the whole image was read as one organism; "field": organisms were located first
         "frame_mode": s.frame_mode,
-        "analyst": s.created_by.full_name if s.created_by else None,
+        "analyst": (s.created_by.full_name or s.created_by.username) if s.created_by else None,
         "error_message": s.error_message,
         "model": {"mode": s.model_mode, "name": s.model_name, "version": s.model_version,
                   "dataset_version": s.dataset_version, "classification_source": s.classification_source,
@@ -171,8 +171,15 @@ def sample_detail(db: Session, s: Sample) -> dict:
 
 
 def previous_sample(db: Session, s: Sample) -> Sample | None:
-    """The most recent completed sample before this one (same location preferred)."""
-    q = db.query(Sample).filter(Sample.status == "completed", Sample.id != s.id, Sample.created_at <= s.created_at)
+    """The most recent completed sample before this one owned by the same user."""
+    if s.created_by_id is None:
+        return None
+    q = db.query(Sample).filter(
+        Sample.created_by_id == s.created_by_id,
+        Sample.status == "completed",
+        Sample.id != s.id,
+        Sample.created_at <= s.created_at,
+    )
     if s.location_name:
         prev = q.filter(Sample.location_name == s.location_name).order_by(Sample.created_at.desc()).first()
         if prev:
@@ -199,6 +206,11 @@ def comparison(db: Session, s: Sample) -> dict | None:
             "rows": rows}
 
 
-def match_history_rows(db: Session, limit: int = 200) -> list[HistoricalMatch]:
-    return (db.query(HistoricalMatch).filter(HistoricalMatch.above_threshold.is_(True))
+def match_history_rows(db: Session, owner_user_id: int | None = None, limit: int = 200) -> list[HistoricalMatch]:
+    if owner_user_id is None:
+        return []
+    return (db.query(HistoricalMatch)
+            .join(UnknownObservation, UnknownObservation.id == HistoricalMatch.query_observation_id)
+            .join(Sample, Sample.id == UnknownObservation.sample_pk)
+            .filter(Sample.created_by_id == owner_user_id, HistoricalMatch.above_threshold.is_(True))
             .order_by(HistoricalMatch.created_at.desc()).limit(limit).all())

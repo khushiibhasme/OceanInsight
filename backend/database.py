@@ -109,5 +109,8 @@ def _add_missing_columns() -> None:
         have = {i["name"] for i in insp.get_indexes(table.name)}
         for index in table.indexes:
             if index.name and index.name not in have:
-                index.create(bind=engine)
-                log.info("Added index %s on %s", index.name, table.name)
+                try:
+                    index.create(bind=engine)
+                    log.info("Added index %s on %s", index.name, table.name)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Could not add index %s on %s: %s", index.name, table.name, exc)

@@ -53,11 +53,30 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     full_name: Mapped[str | None] = mapped_column(String(128))
-    email: Mapped[str | None] = mapped_column(String(160))
+    email: Mapped[str | None] = mapped_column(String(160), index=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(String(32), default="researcher")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow)
 
     samples: Mapped[list["Sample"]] = relationship(back_populates="created_by")
+    sessions: Mapped[list["AuthSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    csrf_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime, index=True, nullable=False)
+    created_at: Mapped[dt.datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
+    last_seen_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime, index=True, nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    user: Mapped["User"] = relationship(back_populates="sessions")
 
 
 class Organism(Base):
@@ -124,7 +143,7 @@ class Sample(Base):
     # A re-upload of the same image is the same observation, not a recurrence.
     duplicate_of: Mapped[str | None] = mapped_column(String(32), index=True)
 
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), index=True)
     created_by: Mapped["User | None"] = relationship(back_populates="samples")
 
     images: Mapped[list["Image"]] = relationship(back_populates="sample", cascade="all, delete-orphan")

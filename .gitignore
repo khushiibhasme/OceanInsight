@@ -11,7 +11,10 @@ env/
 
 # --- secrets & local config ---------------------------------------------
 .env
+.env.*
+!.env.example
 data/settings.json
+data/demo_cache/
 
 # --- generated data ------------------------------------------------------
 database/*.db

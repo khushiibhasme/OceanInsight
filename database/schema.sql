@@ -51,11 +51,34 @@ CREATE TABLE users (
   username VARCHAR(64) NOT NULL, 
   full_name VARCHAR(128), 
   email VARCHAR(160), 
+  password_hash VARCHAR(255), 
   `role` VARCHAR(32) NOT NULL, 
+  is_active BOOL NOT NULL DEFAULT 1, 
   created_at DATETIME NOT NULL, 
   PRIMARY KEY (id), 
   UNIQUE (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX ix_users_email ON users (email);
+
+CREATE TABLE auth_sessions (
+  id INTEGER NOT NULL AUTO_INCREMENT, 
+  user_id INTEGER NOT NULL, 
+  token_hash VARCHAR(64) NOT NULL, 
+  csrf_token_hash VARCHAR(64), 
+  expires_at DATETIME NOT NULL, 
+  created_at DATETIME, 
+  last_seen_at DATETIME, 
+  revoked_at DATETIME, 
+  user_agent VARCHAR(255), 
+  PRIMARY KEY (id), 
+  UNIQUE (token_hash), 
+  FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX ix_auth_sessions_user_id ON auth_sessions (user_id);
+CREATE INDEX ix_auth_sessions_expires_at ON auth_sessions (expires_at);
+CREATE INDEX ix_auth_sessions_revoked_at ON auth_sessions (revoked_at);
 
 CREATE TABLE samples (
   id INTEGER NOT NULL AUTO_INCREMENT, 
@@ -104,6 +127,7 @@ CREATE INDEX ix_samples_batch_id ON samples (batch_id);
 CREATE INDEX ix_samples_duplicate_of ON samples (duplicate_of);
 CREATE INDEX ix_samples_location_name ON samples (location_name);
 CREATE INDEX ix_samples_created_at ON samples (created_at);
+CREATE INDEX ix_samples_created_by_id ON samples (created_by_id);
 CREATE UNIQUE INDEX ix_samples_sample_id ON samples (sample_id);
 
 CREATE TABLE environmental_data (

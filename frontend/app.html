@@ -32,6 +32,9 @@
   <symbol id="i-right" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></symbol>
   <symbol id="i-tag" viewBox="0 0 24 24"><path d="M4 5h8l8 8-7 7-9-9z"/><circle cx="8.5" cy="8.5" r="1"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 17l5-5-5-5"/><path d="M15 12H4"/><path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -47,8 +50,106 @@
   <div class="topstatus">
     <button class="status-chip" id="chip-model" type="button" aria-haspopup="dialog" title="Analysis engine"><span class="dot"></span><span id="chip-model-text">Connecting</span></button>
     <span class="status-chip is-quiet" id="chip-db" title="Database"><span class="dot"></span><span id="chip-db-text">Database</span></span>
+    <div class="user-bar" id="user-bar" hidden>
+      <span class="user-pill" id="user-pill"><svg class="icon" aria-hidden="true"><use href="#i-user"/></svg><span id="user-name"></span></span>
+      <button class="btn btn-sm btn-ghost" id="btn-logout" type="button"><svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg>Sign out</button>
+    </div>
+    <div class="user-bar" id="demo-nav" hidden>
+      <span class="badge">Read-only demo</span>
+      <button class="btn btn-sm btn-primary" id="btn-demo-signin" type="button">Sign in</button>
+    </div>
   </div>
 </header>
+
+<section class="auth-gate" id="auth-gate" aria-label="Account access" hidden>
+  <div class="auth-shell">
+    <div class="auth-brand">
+      <img src="/static/assets/img/logo.svg?v=1.3.0" alt="" width="34" height="34">
+      <div>
+        <h1 class="display">Ocean<b>Insight</b></h1>
+        <p class="muted small">Private marine microscopy workspace</p>
+      </div>
+    </div>
+
+    <div class="auth-card">
+      <div class="auth-tabs" role="tablist" aria-label="Sign in or create an account">
+        <button class="tab is-on" id="tab-login" type="button" role="tab" aria-selected="true" aria-controls="login-form">Sign in</button>
+        <button class="tab" id="tab-register" type="button" role="tab" aria-selected="false" aria-controls="register-form">Create account</button>
+      </div>
+
+      <div class="notice" id="auth-notice" role="status" hidden></div>
+      <div class="error-box" id="auth-error" role="alert" hidden></div>
+
+      <form id="login-form" class="auth-form" method="post" action="/api/auth/login">
+        <div class="field">
+          <label for="login-identifier">Username or email</label>
+          <input class="input" id="login-identifier" name="identifier" type="text" autocomplete="username" spellcheck="false" autocorrect="off" autocapitalize="off" enterkeyhint="next" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="pw-wrap">
+            <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" enterkeyhint="done" required>
+            <button class="pw-toggle" type="button" data-pw="login-password" aria-label="Show password" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-lg auth-submit" id="btn-login" type="submit">Sign in</button>
+      </form>
+
+      <form id="register-form" class="auth-form" method="post" action="/api/auth/register" hidden>
+        <div class="field">
+          <label for="reg-fullname">Full name</label>
+          <input class="input" id="reg-fullname" name="full_name" type="text" autocomplete="name" enterkeyhint="next" required maxlength="128">
+        </div>
+        <div class="field">
+          <label for="reg-username">Username</label>
+          <input class="input" id="reg-username" name="username" type="text" autocomplete="username" spellcheck="false" autocorrect="off" autocapitalize="off" enterkeyhint="next" minlength="3" maxlength="40" required>
+          <span class="hint">3–40 characters: lowercase letters, digits, ., _ or -.</span>
+        </div>
+        <div class="field">
+          <label for="reg-email">Email address</label>
+          <input class="input" id="reg-email" name="email" type="email" autocomplete="email" spellcheck="false" enterkeyhint="next" required maxlength="160">
+        </div>
+        <div class="field">
+          <label for="reg-password">Password</label>
+          <div class="pw-wrap">
+            <input class="input" id="reg-password" name="password" type="password" autocomplete="new-password" enterkeyhint="done" minlength="10" maxlength="128" required>
+            <button class="pw-toggle" type="button" data-pw="reg-password" aria-label="Show password" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+          </div>
+          <span class="hint">At least 10 characters. Password managers and pasting are supported.</span>
+        </div>
+        <button class="btn btn-primary btn-lg auth-submit" id="btn-register" type="submit">Create account</button>
+      </form>
+
+      <div class="auth-divider"><span>or explore without an account</span></div>
+      <button class="btn btn-ghost auth-demo-btn" id="btn-try-demo" type="button">Try Portfolio Demo (read-only)</button>
+      <p class="auth-foot muted small">Each account's samples, images, reviews, discovery map, analytics and PDF reports are strictly isolated. Sessions use HttpOnly cookies.</p>
+    </div>
+  </div>
+</section>
+
+<div class="demo-banner" id="demo-banner" role="region" aria-label="Portfolio Demo notice" hidden>
+  <div class="demo-banner-inner">
+    <span><b>Portfolio Demo (read-only).</b> Showing preloaded example images analysed with the active engine. No signup required; uploads, reviews and real users' data are completely isolated and disabled.</span>
+    <button class="btn btn-sm btn-primary" id="btn-demo-exit" type="button">Sign in / Create account</button>
+  </div>
+</div>
+
+<section class="demo-view" id="demo-view" aria-label="Read-only Portfolio Demo" hidden>
+  <div class="view-head">
+    <div>
+      <h1 class="display">Portfolio Demo</h1>
+      <p class="muted" id="demo-provenance">Preloaded read-only example images. Not an accuracy measurement.</p>
+    </div>
+    <div class="view-actions">
+      <select class="select" id="demo-picker" aria-label="Example sample"></select>
+    </div>
+  </div>
+  <div id="demo-body"></div>
+  <div class="charts-grid demo-charts">
+    <figure class="chart-card"><figcaption>Example composition (preloaded samples only)</figcaption><div class="chart-box"><canvas id="demo-ch-dist"></canvas></div></figure>
+    <figure class="chart-card"><figcaption>Example confidence distribution (preloaded samples only)</figcaption><div class="chart-box"><canvas id="demo-ch-conf"></canvas></div></figure>
+  </div>
+</section>
 
 <main id="main">
 
@@ -84,7 +185,7 @@
           <div class="field"><label for="m-type">Sample type</label><input class="input" id="m-type" name="sample_type" placeholder="Surface water"></div>
           <div class="field"><label for="m-depth">Depth (m)</label><input class="input input-mono" type="number" id="m-depth" name="depth_m" min="0" max="12000" step="any" inputmode="decimal"></div>
           <div class="field"><label for="m-source">Instrument</label><input class="input" id="m-source" name="image_source" placeholder="Brightfield 40×"></div>
-          <div class="field"><label for="m-analyst">Analyst</label><input class="input" id="m-analyst" name="analyst"></div>
+          <div class="field"><label for="m-analyst">Owner (authenticated account)</label><input class="input" id="m-analyst" name="analyst" readonly></div>
           <div class="field span2" id="frame-mode-field" hidden><label for="m-frame">The image shows</label>
             <select class="select" id="m-frame" name="frame_mode">
               <option value="auto" selected>Decide from the image size</option>
@@ -271,16 +372,21 @@
 
   <div class="tabpanel" role="tabpanel" data-tab="general">
     <form id="general-form" class="card form-card">
-      <div class="field"><label for="s-analyst">Your name</label><input class="input" id="s-analyst"><span class="hint">Recorded with every verification decision.</span></div>
+      <div class="field"><label for="s-analyst">Your name</label><input class="input" id="s-analyst" maxlength="128" required><span class="hint">Updates your account display name. Samples and reviews are always attributed to your authenticated account.</span></div>
       <div class="pair">
-        <div class="field"><label for="s-loc">Default location</label><input class="input" id="s-loc"></div>
-        <div class="field"><label for="s-stype">Default sample type</label><input class="input" id="s-stype"></div>
+        <div class="field"><label for="s-account-user">Username</label><input class="input input-mono" id="s-account-user" readonly></div>
+        <div class="field"><label for="s-account-role">Account role</label><input class="input" id="s-account-role" readonly></div>
+      </div>
+      <div id="global-defaults-wrap" class="pair">
+        <div class="field"><label for="s-loc">Default location (admin)</label><input class="input" id="s-loc"></div>
+        <div class="field"><label for="s-stype">Default sample type (admin)</label><input class="input" id="s-stype"></div>
       </div>
       <div class="form-foot"><button class="btn btn-primary" type="submit">Save changes</button><span class="small ok-note" id="g-saved" hidden>Changes saved</span></div>
     </form>
   </div>
 
   <div class="tabpanel" role="tabpanel" data-tab="analysis" hidden>
+    <p class="notice" id="analysis-admin-note" hidden>Global analysis thresholds are read-only for standard accounts. An administrator can adjust them.</p>
     <form id="analysis-form" class="card form-card">
       <div class="field"><label for="s-conf">Confidence threshold <output class="num" id="s-conf-out">0.50</output></label>
         <input class="range" type="range" id="s-conf" min="5" max="99" step="1">

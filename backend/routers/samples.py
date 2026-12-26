@@ -9,9 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from backend.auth import require_owned_sample, require_user, require_user_mutation
 from backend.config import get_settings
 from backend.database import get_db
-from backend.models import Detection, Review, Sample, UnknownObservation
+from backend.models import Detection, Image, Review, Sample, UnknownObservation, User
 from backend.services import storage
 from backend.services.serializers import (
     comparison,
@@ -20,6 +21,7 @@ from backend.services.serializers import (
     sample_summary,
     unknown_observation_dict,
 )
+from fastapi.responses import FileResponse
 
 router = APIRouter(prefix="/api", tags=["samples"])
 
@@ -39,6 +41,7 @@ def _parse_date(v: str | None, end: bool = False) -> dt.datetime | None:
 @router.get("/samples")
 def list_samples(
     db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(require_user)],
     q: str | None = Query(None, description="Sample ID / location substring"),
     organism: str | None = Query(None, description="Only samples containing this label"),
     known: str | None = Query(None, pattern="^(known|unknown|all)$"),
@@ -50,7 +53,7 @@ def list_samples(
     page_size: int = Query(25, ge=1, le=200),
     sort: str = Query("newest", pattern="^(newest|oldest|most_unknown|most_total)$"),
 ):
-    query = db.query(Sample)
+    query = db.query(Sample).filter(Sample.created_by_id == user.id)
     if q:
         like = f"%{q.strip()}%"
         query = query.filter(or_(Sample.sample_id.ilike(like), Sample.location_name.ilike(like), Sample.notes.ilike(like)))
@@ -78,20 +81,18 @@ def list_samples(
 
 
 @router.get("/samples/{sample_id}")
-def get_sample(sample_id: str, db: Annotated[Session, Depends(get_db)]):
-    s = db.query(Sample).filter(Sample.sample_id == sample_id).first()
-    if not s:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Sample not found."})
+def get_sample(sample_id: str, db: Annotated[Session, Depends(get_db)],
+               user: Annotated[User, Depends(require_user)]):
+    s = require_owned_sample(db, sample_id, user)
     data = sample_detail(db, s)
     data["comparison"] = comparison(db, s) if s.status == "completed" else None
     return data
 
 
 @router.delete("/samples/{sample_id}")
-def delete_sample(sample_id: str, db: Annotated[Session, Depends(get_db)]):
-    s = db.query(Sample).filter(Sample.sample_id == sample_id).first()
-    if not s:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Sample not found."})
+def delete_sample(sample_id: str, db: Annotated[Session, Depends(get_db)],
+                  user: Annotated[User, Depends(require_user_mutation)]):
+    s = require_owned_sample(db, sample_id, user)
     if s.status in ("queued", "processing"):
         raise HTTPException(409, detail={"code": "busy", "message": "Sample is still being processed."})
     # The reviews table is the append-only audit trail of human decisions and the
@@ -105,10 +106,11 @@ def delete_sample(sample_id: str, db: Annotated[Session, Depends(get_db)]):
                        "verification history and reference material, so it is kept."})
     paths = [i.file_path for i in s.images] + [r.file_path for r in s.reports]
     crop_dir = get_settings().upload_path / "crops" / s.sample_id
+    owner_id = s.created_by_id
     db.delete(s)
     db.commit()
     from backend.services import discovery_service
-    discovery_service.invalidate()
+    discovery_service.invalidate(owner_id)
     for p in paths:
         try:
             storage.to_absolute(p).unlink(missing_ok=True)
@@ -120,18 +122,20 @@ def delete_sample(sample_id: str, db: Annotated[Session, Depends(get_db)]):
 
 @router.get("/samples/{sample_id}/detections")
 def sample_detections(sample_id: str, db: Annotated[Session, Depends(get_db)],
+                      user: Annotated[User, Depends(require_user)],
                       min_confidence: float = Query(0.0, ge=0.0, le=1.0)):
-    s = db.query(Sample).filter(Sample.sample_id == sample_id).first()
-    if not s:
-        raise HTTPException(404, detail={"code": "not_found", "message": "Sample not found."})
+    s = require_owned_sample(db, sample_id, user)
     dets = [detection_dict(d) for d in sorted(s.detections, key=lambda d: d.index_in_sample) if d.confidence >= min_confidence]
     return {"sample_id": s.sample_id, "detections": dets, "count": len(dets)}
 
 
 @router.get("/gallery")
-def gallery(db: Annotated[Session, Depends(get_db)], limit: int = Query(40, ge=1, le=400),
+def gallery(db: Annotated[Session, Depends(get_db)],
+            user: Annotated[User, Depends(require_user)],
+            limit: int = Query(40, ge=1, le=400),
             unknown_only: bool = False, label: str | None = None, sample_id: str | None = None):
-    q = db.query(Detection).join(Sample, Sample.id == Detection.sample_pk).filter(Sample.status == "completed")
+    q = (db.query(Detection).join(Sample, Sample.id == Detection.sample_pk)
+         .filter(Sample.created_by_id == user.id, Sample.status == "completed"))
     if unknown_only:
         q = q.filter(Detection.is_unknown.is_(True))
     if label:
@@ -144,9 +148,13 @@ def gallery(db: Annotated[Session, Depends(get_db)], limit: int = Query(40, ge=1
 
 
 @router.get("/unknowns")
-def list_unknowns(db: Annotated[Session, Depends(get_db)], limit: int = Query(50, ge=1, le=500),
+def list_unknowns(db: Annotated[Session, Depends(get_db)],
+                  user: Annotated[User, Depends(require_user)],
+                  limit: int = Query(50, ge=1, le=500),
                   recurring_only: bool = False):
-    q = db.query(UnknownObservation)
+    q = (db.query(UnknownObservation)
+         .join(Sample, Sample.id == UnknownObservation.sample_pk)
+         .filter(Sample.created_by_id == user.id))
     if recurring_only:
         q = q.filter(UnknownObservation.match_count >= 1)
     rows = q.order_by(UnknownObservation.observed_at.desc()).limit(limit).all()
@@ -154,14 +162,54 @@ def list_unknowns(db: Annotated[Session, Depends(get_db)], limit: int = Query(50
 
 
 @router.get("/unknowns/{observation_id}")
-def get_unknown(observation_id: int, db: Annotated[Session, Depends(get_db)]):
-    o = db.get(UnknownObservation, observation_id)
+def get_unknown(observation_id: int, db: Annotated[Session, Depends(get_db)],
+                user: Annotated[User, Depends(require_user)]):
+    o = (db.query(UnknownObservation)
+         .join(Sample, Sample.id == UnknownObservation.sample_pk)
+         .filter(UnknownObservation.id == observation_id, Sample.created_by_id == user.id)
+         .first())
     if not o:
         raise HTTPException(404, detail={"code": "not_found", "message": "Observation not found."})
     return unknown_observation_dict(o)
 
 
 @router.get("/locations")
-def locations(db: Annotated[Session, Depends(get_db)]):
-    rows = db.query(Sample.location_name).filter(Sample.location_name.isnot(None)).distinct().all()
+def locations(db: Annotated[Session, Depends(get_db)],
+              user: Annotated[User, Depends(require_user)]):
+    rows = (db.query(Sample.location_name)
+            .filter(Sample.created_by_id == user.id, Sample.location_name.isnot(None))
+            .distinct().all())
     return {"items": sorted(r[0] for r in rows)}
+
+
+@router.get("/media/{rel_path:path}")
+def serve_media(rel_path: str, db: Annotated[Session, Depends(get_db)],
+                user: Annotated[User, Depends(require_user)]):
+    """Serve uploaded originals, analysed overlays and detection crops ONLY to their owner."""
+    abs_path = storage.resolve_safe_upload_path(rel_path)
+    if abs_path is None:
+        raise HTTPException(404, detail={"code": "not_found", "message": "File not found."})
+    canonical_rel = storage.to_relative(abs_path)
+    # Match strictly against records owned by the authenticated user
+    owned = False
+    if rel_path.startswith("crops/"):
+        owned = (db.query(Detection.id)
+                 .join(Sample, Sample.id == Detection.sample_pk)
+                 .filter(Sample.created_by_id == user.id,
+                         Detection.crop_path.in_([canonical_rel, abs_path.as_posix()]))
+                 .first()) is not None
+    elif rel_path.startswith(("originals/", "analyzed/")):
+        owned = (db.query(Image.id)
+                 .join(Sample, Sample.id == Image.sample_pk)
+                 .filter(Sample.created_by_id == user.id,
+                         Image.file_path.in_([canonical_rel, abs_path.as_posix()]))
+                 .first()) is not None
+    if not owned or not abs_path.is_file():
+        raise HTTPException(404, detail={"code": "not_found", "message": "File not found."})
+    return FileResponse(
+        str(abs_path),
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

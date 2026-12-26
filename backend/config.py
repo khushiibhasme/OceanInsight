@@ -58,6 +58,29 @@ class Settings(BaseSettings):
     # backend/services/validation.effective_min_image_side.
     min_image_side: int = 64
     max_image_side: int = 12000
+    max_image_pixels: int = 40_000_000  # decompression-bomb guard (40 MP)
+
+    # --- resource & concurrency limits -------------------------------------
+    max_request_body_mb: int = 28       # slightly above max_upload_mb for multipart overhead
+    max_json_body_mb: int = 2
+    max_concurrent_analyses: int = 2
+    max_storage_mb: int = 0             # 0 = unlimited; set e.g. 250 on small hosts
+    max_samples_per_user: int = 0       # 0 = unlimited; set e.g. 50 for public signups
+
+    # --- authentication & sessions -----------------------------------------
+    session_cookie_name: str = "oi_session"
+    csrf_cookie_name: str = "oi_csrf"
+    session_ttl_hours: int = 168        # 7 days
+    cookie_secure: bool | None = None   # None => True in production, False in dev/test
+    cookie_samesite: str = "lax"        # lax | strict | none
+    allow_registration: bool = True
+    auth_rate_limit_login_per_min: int = 10
+    auth_rate_limit_register_per_min: int = 5
+    admin_usernames: str = ""           # comma-separated usernames granted admin role at runtime
+    trust_proxy_headers: bool = False   # set True only behind a trusted reverse proxy (e.g. Render)
+
+    # --- public read-only portfolio demo -----------------------------------
+    demo_enabled: bool = True
 
     # --- analysis ----------------------------------------------------------
     default_confidence_threshold: float = 0.50
@@ -72,6 +95,23 @@ class Settings(BaseSettings):
     single_max_short_side: int = 320        # frame_mode=auto: shorter side below this = one organism per image
 
     # --- derived helpers ---------------------------------------------------
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower().startswith("prod")
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        return self.cookie_secure if self.cookie_secure is not None else self.is_production
+
+    @property
+    def effective_cookie_samesite(self) -> str:
+        val = self.cookie_samesite.strip().lower()
+        return val if val in ("lax", "strict", "none") else "lax"
+
+    @property
+    def admin_username_set(self) -> set[str]:
+        return {u.strip().lower() for u in self.admin_usernames.split(",") if u.strip()}
+
     @property
     def app_version(self) -> str:
         return APP_VERSION

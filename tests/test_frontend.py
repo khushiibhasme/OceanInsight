@@ -20,7 +20,7 @@ from pathlib import Path
 from tests.conftest import upload, wait_completed
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
-VIEWS = {"analyze", "results", "discover", "review", "reports", "settings"}
+VIEWS = {"analyze", "results", "discover", "review", "reports", "settings", "demo"}
 OWN_FILES = [p for p in sorted(FRONTEND.rglob("*")) if p.suffix in {".html", ".css", ".js"} and "vendor" not in p.parts]
 
 
